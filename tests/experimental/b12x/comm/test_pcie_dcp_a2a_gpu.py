@@ -12,7 +12,7 @@ import torch.multiprocessing as mp
 
 import b12x.comm.pcie.pcie_dcp_a2a as pcie_dcp_a2a
 from b12x.comm.pcie import _dcp_preparation as preparation
-from b12x.preparation import CollectiveRequirement, PreparationSession
+from b12x.preparation import CollectiveRequirement, PreparationSession, PreparedCall
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReduce
 from b12x.comm.pcie.pcie_dcp_a2a import (
     PCIeDCPA2A,
@@ -136,7 +136,9 @@ def _local_staging_words(channel, stream: torch.cuda.Stream) -> tuple[int, int]:
     return words[0].value, words[1].value
 
 
-def _prepare_channel(session, channel):
+def _prepare_channel(session, channel, *, pairwise=False):
+    from b12x.comm import pcie
+
     plans = {}
     for operation, dtypes in (
         ("all_gather_heads", (torch.bfloat16, torch.float16, torch.float8_e4m3fn)),
@@ -144,17 +146,17 @@ def _prepare_channel(session, channel):
     ):
         for dtype in dtypes:
             if operation == "all_gather_heads":
+                # Selected ring plans bind the row shape; replay uses one-row views.
                 call = dict(
-                    threads=GATHER_THREADS,
                     local_input=torch.zeros(
-                        MAX_BATCH,
+                        1 if pairwise else MAX_BATCH,
                         channel.heads_per_rank,
                         QUERY_HEAD_DIM,
                         dtype=dtype,
                         device=channel.device,
                     ),
                     out=torch.empty(
-                        MAX_BATCH,
+                        1 if pairwise else MAX_BATCH,
                         TOTAL_HEADS,
                         QUERY_HEAD_DIM,
                         dtype=dtype,
@@ -186,9 +188,27 @@ def _prepare_channel(session, channel):
             query = preparation.query_from_runtime(
                 channel,
                 surface=f"DcpAllToAll.{operation}",
-                call=call,
+                call=dict(call, threads=GATHER_THREADS)
+                if operation == "all_gather_heads"
+                else call,
             )
-            plan = preparation.plan(query, runtime=channel)
+            if pairwise:
+                implementation = (
+                    "dcp_ring" if operation == "all_gather_heads" else "dcp_pairwise"
+                )
+                plan = pcie.plan(
+                    query,
+                    runtime=channel,
+                    override=pcie.CollectiveConfig(
+                        implementation=implementation,
+                        threads=128,
+                        blocks=8,
+                        submode="barrier" if operation == "all_gather_heads" else "",
+                        active_blocks=8 if operation == "all_gather_heads" else 0,
+                    ),
+                )
+            else:
+                plan = preparation.plan(query, runtime=channel)
             name = f"{operation}-{dtype}"
             session.prepare(
                 (
@@ -198,8 +218,8 @@ def _prepare_channel(session, channel):
                             key=name,
                             ranks=tuple(range(channel.world_size)),
                         ),
-                        prepare_call=lambda state, call=call: preparation.prepare_call(
-                            state, **call
+                        prepare_call=lambda state, call=call: PreparedCall(
+                            run=lambda: state.run(**call), output=call["out"]
                         ),
                     ),
                 ),
@@ -424,6 +444,8 @@ def _check_graph(
     rank: int,
     world_size: int,
     device: torch.device,
+    *,
+    pairwise: bool = False,
 ) -> None:
     stream = torch.cuda.Stream(device=device)
     pool.prepare_channels(("graph",))
@@ -479,7 +501,7 @@ def _check_graph(
     ]
 
     with torch.cuda.stream(stream):
-        plans = _prepare_channel(session, channel)
+        plans = _prepare_channel(session, channel, pairwise=pairwise)
         channel.all_gather_heads(
             local_queries[0],
             gathered_queries[0],
@@ -498,7 +520,7 @@ def _check_graph(
     graph = torch.cuda.CUDAGraph()
     with pool.capture(stream, channel_id="graph:layer-stack") as graph_channel:
         with torch.cuda.stream(stream):
-            graph_plans = _prepare_channel(session, graph_channel)
+            graph_plans = _prepare_channel(session, graph_channel, pairwise=pairwise)
         with session.capture(), torch.cuda.graph(graph, stream=stream):
             for layer in range(layers):
                 graph_channel.all_gather_heads(
@@ -765,12 +787,15 @@ def _check_queued_mixed_grid_graph(
     rank: int,
     world_size: int,
     device: torch.device,
+    *,
+    pairwise: bool = False,
 ) -> None:
     """Stress slot retirement across odd, mixed-grid graph replays.
 
-    The graph intentionally contains 2-block gather, 16-block LSE, then
-    2-block gather.  Its odd transport-node count flips the starting slot on
-    every replay.  Replays are queued without a rank barrier or device sync,
+    Pairwise runs mix an eight-CTA ring and pairwise LSE with the direct gather.
+    Direct runs retain the 2-block gather, 16-block LSE, 2-block gather stack.
+    The odd transport-node count flips the starting slot on every replay.
+    Replays are queued without a rank barrier or device sync,
     and rank zero pauses after its first enqueue so peer hosts can enqueue the
     next replay before rank zero enqueues its matching launch.
     """
@@ -817,7 +842,12 @@ def _check_queued_mixed_grid_graph(
     graph = torch.cuda.CUDAGraph()
     dist.barrier()
     with pool.capture(channel_id="graph:mixed-grid") as channel:
-        plans = _prepare_channel(session, channel)
+        plain_plans = _prepare_channel(session, channel)
+        plans = (
+            _prepare_channel(session, channel, pairwise=True)
+            if pairwise
+            else plain_plans
+        )
         with session.capture(), torch.cuda.graph(graph):
             channel.all_gather_heads(
                 query_a, gathered_a, plan=plans["all_gather_heads", query_a.dtype]
@@ -830,7 +860,7 @@ def _check_queued_mixed_grid_graph(
                 lse_base="natural",
             )
             channel.all_gather_heads(
-                query_b, gathered_b, plan=plans["all_gather_heads", query_b.dtype]
+                query_b, gathered_b, plan=plain_plans["all_gather_heads", query_b.dtype]
             )
 
     replay_steps = (4100, 4200, 4300)
@@ -945,6 +975,7 @@ def _worker(
     heads_per_rank: int | None,
     query_head_dim: int,
     gather_threads: int,
+    pairwise: bool,
 ) -> None:
     global TOTAL_HEADS, QUERY_HEAD_DIM, GATHER_THREADS
     GATHER_THREADS = gather_threads
@@ -993,11 +1024,13 @@ def _worker(
         dist.barrier()
         if rank == 0:
             print("A2A GPU gate: graph replay", flush=True)
-        _check_graph(pool, session, rank, world_size, device)
+        _check_graph(pool, session, rank, world_size, device, pairwise=pairwise)
         dist.barrier()
         if rank == 0:
             print("A2A GPU gate: queued mixed-grid skew", flush=True)
-        _check_queued_mixed_grid_graph(pool, session, rank, world_size, device)
+        _check_queued_mixed_grid_graph(
+            pool, session, rank, world_size, device, pairwise=pairwise
+        )
         if rank == 0:
             print("A2A GPU gate: complete", flush=True)
         torch.cuda.synchronize(device)
@@ -1259,8 +1292,9 @@ def _preflight_rejection_worker(rank: int, world_size: int, port: int) -> None:
 
 @pytest.mark.parametrize("heads_per_rank,query_head_dim", [(None, 576), (3, 64)])
 @pytest.mark.parametrize("gather_threads", [256, 1024])
+@pytest.mark.parametrize("pairwise", [False, True])
 def test_pcie_dcp_a2a_eager_and_cuda_graph_correctness(
-    heads_per_rank, query_head_dim, gather_threads
+    heads_per_rank, query_head_dim, gather_threads, pairwise
 ):
     if (
         os.getenv("B12X_PCIE_DCP_TEST_EXPECT_RESIDENCY_REJECTION") == "1"
@@ -1270,6 +1304,8 @@ def test_pcie_dcp_a2a_eager_and_cuda_graph_correctness(
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     world_size = int(os.getenv("B12X_PCIE_DCP_A2A_WORLD_SIZE", "2"))
+    if pairwise and world_size != 4:
+        pytest.skip("pairwise payloads require world size four")
     if gather_threads == 1024 and world_size != 2:
         pytest.skip("1024-thread gather blocks use the TP2 kernel")
     if world_size not in (2, 4, 8, 16):
@@ -1280,7 +1316,14 @@ def test_pcie_dcp_a2a_eager_and_cuda_graph_correctness(
         )
     mp.spawn(
         _worker,
-        args=(world_size, _free_port(), heads_per_rank, query_head_dim, gather_threads),
+        args=(
+            world_size,
+            _free_port(),
+            heads_per_rank,
+            query_head_dim,
+            gather_threads,
+            pairwise,
+        ),
         nprocs=world_size,
         join=True,
     )
@@ -1329,3 +1372,234 @@ def test_pcie_dcp_a2a_coordinates_one_rank_preflight_failure_before_ipc():
         nprocs=world_size,
         join=True,
     )
+
+
+def _varlen_worker(rank, world, port):
+    from b12x.comm import pcie
+    from b12x.preparation import PreparedCall
+    from b12x.comm.pcie._dcp_a2a_cute import _GRAPH_EPOCH_INDEX, _GRAPH_ARRIVED_INDEX
+    from b12x.comm.pcie.pcie_dcp_a2a import _SIGNAL_BYTES
+
+    torch.set_num_threads(2)
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
+    )
+    # Small banks exercise repeated reuse without a large fixture allocation.
+    bank, capacity = 16384, 131072
+    owner = pcie.DcpAllToAll.from_exchange_group(
+        exchange_group=dist.group.WORLD,
+        device=device,
+        max_batch_size=1,
+        total_heads=world,
+        head_dim=bank // (2 * world),
+        stream_affine=False,
+    )
+    other = pcie.DcpAllToAll.from_exchange_group(
+        exchange_group=dist.group.WORLD,
+        device=device,
+        max_batch_size=1,
+        total_heads=world,
+        head_dim=64,
+        stream_affine=False,
+    )
+    session = PreparationSession(
+        device=device, autotune=False, compile_workers=2, prime=False
+    )
+    graphs, cases, requests = [], [], []
+    try:
+        for size in (capacity, capacity // 2):
+            out = torch.empty((world, size), dtype=torch.uint8, device=device)
+            counts = torch.zeros(world, dtype=torch.int64, device=device)
+            query = pcie.query_from_runtime(
+                owner,
+                surface="DcpAllToAll.all_gather_varlen",
+                call={"out": out, "counts": counts, "bank_bytes": bank},
+            )
+            plan = pcie.plan(query, runtime=owner)
+            requests.append(
+                plan.request(
+                    name=f"varlen-{size}",
+                    prepare_call=lambda state, o=out, c=counts: PreparedCall(
+                        run=lambda: state.run(out=o, counts=c), output=o
+                    ),
+                    collective=CollectiveRequirement(
+                        key=f"varlen-{size}", ranks=tuple(range(world))
+                    ),
+                )
+            )
+            cases.append((out, counts, plan))
+        heads = []
+        for channel in (owner, other):
+            source = torch.full(
+                (1, 1, channel.query_head_dim),
+                rank + 1,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            output = torch.empty(
+                (1, world, channel.query_head_dim), dtype=torch.bfloat16, device=device
+            )
+            query = pcie.query_from_runtime(
+                channel,
+                surface="DcpAllToAll.all_gather_heads",
+                call={
+                    "local_input": source,
+                    "out": output,
+                    "threads": 128,
+                    "block_limit": 8,
+                },
+            )
+            plan = preparation.plan(query, runtime=channel)
+            requests.append(
+                plan.request(
+                    name=f"heads-{len(heads)}",
+                    prepare_call=lambda state, x=source, y=output: PreparedCall(
+                        run=lambda: state.run(local_input=x, out=y), output=y
+                    ),
+                    collective=CollectiveRequirement(
+                        key=f"heads-{len(heads)}", ranks=tuple(range(world))
+                    ),
+                )
+            )
+            heads.append((channel, source, output, plan))
+        session.prepare(
+            tuple(requests),
+            coordinator=lambda progress: (
+                progress.ready_collectives[0].key
+                if progress.ready_collectives
+                else None
+            ),
+        )
+        out, counts, plan = cases[0]
+        out[rank].fill_(rank + 11)
+        counts.fill_(capacity)
+        torch.cuda.synchronize(device)
+        with torch.cuda.device((rank + 1) % world):
+            owner.all_gather_varlen(out[rank], counts, out=out, plan=plan)
+        torch.cuda.synchronize(device)
+        for peer in range(world):
+            assert torch.all(out[peer] == peer + 11)
+        counts.zero_()
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for out, counts, plan in cases:
+                owner.all_gather_varlen(out[rank], counts, out=out, plan=plan)
+                stream.synchronize()
+                dist.barrier()
+                graph = torch.cuda.CUDAGraph()
+                with session.capture(), torch.cuda.graph(graph, stream=stream):
+                    owner.all_gather_varlen(out[rank], counts, out=out, plan=plan)
+                graphs.append(graph)
+            auxiliary = torch.cuda.Stream(device=device)
+            out, counts, plan = cases[0]
+            for reverse in (False, True):
+                graph = torch.cuda.CUDAGraph()
+                with session.capture(), torch.cuda.graph(graph, stream=stream):
+                    channel, source, output, head_plan = heads[0]
+                    # One owner is serialized across different collective contracts.
+                    channel.all_gather_heads(source, out=output, plan=head_plan)
+                    channel, source, output, head_plan = heads[1]
+                    if reverse:
+                        channel.all_gather_heads(source, out=output, plan=head_plan)
+                    auxiliary.wait_stream(stream)
+                    with torch.cuda.stream(auxiliary):
+                        owner.all_gather_varlen(out[rank], counts, out=out, plan=plan)
+                    if not reverse:
+                        channel.all_gather_heads(source, out=output, plan=head_plan)
+                    stream.wait_stream(auxiliary)
+                graphs.append(graph)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        # Ready, acknowledgement, and epoch counters all cross uint32 wrap.
+        words = (ctypes.c_uint32 * (_SIGNAL_BYTES // 4))()
+        for i in range(64 * 16):
+            words[i] = 0xFFFFFFFD
+        for i in range(64 * 16, len(words), 32):
+            words[i] = words[i + 3] = 0xFFFFFFFD
+        words[_GRAPH_EPOCH_INDEX], words[_GRAPH_ARRIVED_INDEX] = 0xFFFFFFFD, 0
+        owner._ipc.cudaMemcpyAsync(
+            owner._signal_ptrs[rank],
+            ctypes.addressof(words),
+            _SIGNAL_BYTES,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        schedule, snapshots, operands = [], [], []
+        columns = torch.arange(capacity, device=device)
+        for trial in range(20):
+            variant = (trial // 2) % 2
+            size = cases[variant][0].shape[1]
+            patterns = (
+                [0] * world,
+                [size] + [0] * (world - 1),
+                [bank - 16, bank, bank + 16, size],
+                [16 * (r + 1) for r in range(world)],
+                [size] * world,
+            )
+            values = (patterns[trial % len(patterns)] * world)[:world]
+            schedule.append((variant, values, trial))
+            snapshots.append(torch.empty_like(cases[variant][0]))
+            operands.append(
+                (
+                    torch.tensor(values, dtype=torch.int64, device=device),
+                    ((columns[:size] + rank * 37 + trial * 13) % 251).to(torch.uint8),
+                )
+            )
+        # Exercise both construction orders on distinct owners under rank skew.
+        for reverse in (False, True):
+            out, counts, _ = cases[0]
+            counts.fill_(capacity)
+            out[rank].fill_(rank + 7)
+            if rank == int(reverse):
+                torch.cuda._sleep(500000)
+            for _ in range(5):
+                graphs[2 + int(reverse)].replay()
+            torch.cuda.synchronize()
+            for peer in range(world):
+                assert torch.all(out[peer] == peer + 7)
+                for _, _, output, _ in heads:
+                    assert torch.all(output[:, peer] == peer + 1)
+        for skew in (0, world - 1):
+            if rank == skew:
+                torch.cuda._sleep(500000)
+            # No host rank barriers between adjacent or alternating graph replays.
+            for (variant, values, trial), saved, (sizes, payload) in zip(
+                schedule, snapshots, operands
+            ):
+                out, counts, _ = cases[variant]
+                out.fill_(0xA5)
+                out[rank].copy_(payload)
+                counts.copy_(sizes)
+                graphs[variant].replay()
+                saved.copy_(out)
+            torch.cuda.synchronize()
+            for (variant, values, trial), saved in zip(schedule, snapshots):
+                for peer, count in enumerate(values):
+                    expected = (
+                        (columns[: saved.shape[1]] + peer * 37 + trial * 13) % 251
+                    ).to(torch.uint8)
+                    assert torch.equal(saved[peer, :count], expected[:count])
+                    if peer == rank:
+                        assert torch.equal(saved[peer, count:], expected[count:])
+                    else:
+                        assert torch.all(saved[peer, count:] == 0xA5)
+        dist.barrier()
+    finally:
+        torch.cuda.synchronize()
+        for graph in graphs:
+            graph.reset()
+        session.close()
+        other.close()
+        owner.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_varlen_ring_queued_replay(world):
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} peer-accessible GPUs")
+    mp.spawn(_varlen_worker, args=(world, _free_port()), nprocs=world, join=True)

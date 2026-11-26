@@ -13,12 +13,12 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
     CollectiveRequirement,
+    FixedMemoryRequirements,
     FrozenMapping,
     MemoryRequirements,
     PersistentMemory,
     Plan,
     PreparedCall,
-    current_plan,
 )
 
 from ._tuning import PcieConfig, PcieQuery, TUNING
@@ -269,6 +269,10 @@ def compile_owner_surface(query_payload, ordinal):
         if query.surface == "PCIeIslandRSAllReduce.all_reduce":
             from ._island_rs_cute import get_island_rs_launcher
 
+            if call.get("cross_island_dma", False):
+                from ._island_copy import get_packet_programs
+
+                return get_packet_programs(query.rank, call["threads"], ordinal)
             return get_island_rs_launcher(
                 query.world_size,
                 query.rank,
@@ -330,26 +334,26 @@ def plan(
     ):
         raise ValueError("query differs from the island owner's fixed physical grid")
 
-    def memory(_config, _device):
-        slab = int(query.setup["slab_bytes"])
-        # The runtime allocated this slab before declaration. Account its real
-        # residency without claiming an allocation owned by the session.
-        return MemoryRequirements(
+    slab = int(query.setup["slab_bytes"])
+    memory = FixedMemoryRequirements(
+        MemoryRequirements(
             persistent=(
                 PersistentMemory(
-                    ("comm.pcie", query.surface, current_plan(), "slab"),
+                    ("comm.pcie", query.surface, id(runtime), "slab"),
                     slab,
                     slab,
                 ),
             )
         )
+    )
 
     def materialize(selection, device):
-        return _OwnerState(
-            query,
-            runtime,
-            compile_owner_surface(TUNING.encode_query(query), device.ordinal),
-        )
+        from ._island_copy import PacketPrograms
+
+        programs = compile_owner_surface(TUNING.encode_query(query), device.ordinal)
+        if isinstance(programs, PacketPrograms):
+            programs = programs.bind(runtime.packet_transport())
+        return _OwnerState(query, runtime, programs)
 
     return Plan(
         contract=TUNING,

@@ -1,9 +1,13 @@
 """Logical PCIe operations with native transport and launch candidates."""
 
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 
 from b12x.preparation import (
     AutotuneEffort,
+    CollectiveBucket,
+    CollectiveGrid,
+    FixedMemoryRequirements,
     FrozenMapping,
     Knob,
     ParameterBinding,
@@ -13,16 +17,22 @@ from b12x.preparation import (
 )
 from b12x.preparation._efficiency import capture_autotune_effort
 
-from ._tuning import PcieQuery, TUNING as NATIVE
-from ._joint_profile import JOINT_FAMILIES, profile_records
+from ._tuning import (
+    PAIRWISE_THREADS,
+    PAIRWISE_BLOCKS,
+    pairwise_device,
+    PcieQuery,
+    TUNING as NATIVE,
+)
 
 
-# Compiled transport specializations: (local push, cross-island scatter/gather).
+# Compiled choices for local push, cross-island scatter/gather, and cross-island DMA.
 ISLAND_VARIANTS = {
-    "island_rs": (False, False),
-    "island_rsag": (False, True),
-    "island_push": (True, False),
-    "island_push_rsag": (True, True),
+    "island_rs": (False, False, False),
+    "island_rsag": (False, True, False),
+    "island_push": (True, False, False),
+    "island_push_rsag": (True, True, False),
+    "island_hybrid_rsag": (True, True, True),
 }
 
 
@@ -50,6 +60,12 @@ def _configs(query, device=None):
         call = payload["call"]
         blocks = int(call.get("blocks", call.get("block_limit", 16)))
         threads = int(call["threads"])
+        if name in ("dcp_route_separate", "dcp_route_row"):
+            if name == "dcp_route_separate" or pairwise_device(device):
+                yield CollectiveConfig(
+                    implementation=name, threads=threads, blocks=blocks
+                )
+            continue
         if name in ISLAND_VARIANTS:
             # Physical CTAs keep buffer parity synchronized. Only participating
             # CTAs advance communication epochs, so active counts can vary safely.
@@ -78,81 +94,64 @@ def _configs(query, device=None):
                         active_blocks=active,
                     )
             continue
+        if name in ("dcp_pairwise", "twoshot_pairwise"):
+            if pairwise_device(device):
+                yield CollectiveConfig(
+                    implementation=name,
+                    threads=PAIRWISE_THREADS,
+                    blocks=PAIRWISE_BLOCKS,
+                )
+            continue
         if name in (
             "dcp_phased",
             "dcp_phased_push",
             "dcp_ring",
+            "dcp_switch_push",
             "dcp_recursive",
             "dcp_recursive_ready",
+            "dcp_recursive_outer_first",
+            "dcp_recursive_pix_last",
         ):
-            # Automatic admission covers the qualified TP16 hardware. Phased
-            # kernels also have to pass the native cluster occupancy check.
-            if (
-                device is None
-                or device.vendor != "nvidia"
-                or device.compute_capability != (12, 0)
-                or device.sm_count < 64
-            ):
+            # Selected profiles require SM120 hardware with at least 64 SMs.
+            # Phased kernels also have to pass the native cluster occupancy check.
+            if not pairwise_device(device):
                 continue
-            counts = (
-                (threads,)
-                if payload["setup"].get("threads_override", 0)
-                else (
-                    (128,)
-                    if name
-                    in (
-                        "dcp_phased_push",
-                        "dcp_ring",
-                        "dcp_recursive",
-                        "dcp_recursive_ready",
-                    )
-                    else (128, 256, 512)
-                )
+            if payload["setup"].get("threads_override", 0):
+                counts = (threads,)
+            elif name == "dcp_ring":
+                counts = (128, 512)
+            elif name in (
+                "dcp_phased_push",
+                "dcp_recursive",
+                "dcp_recursive_ready",
+                "dcp_recursive_outer_first",
+            ):
+                counts = (128,)
+            else:
+                counts = (128, 256, 512)
+            is_dcp8_pix = (
+                name == "dcp_recursive_pix_last"
+                and query.world_size == 8
+                and not payload["setup"].get("blocks_override", 0)
             )
-            for count in counts:
-                yield CollectiveConfig(
-                    implementation=name,
-                    threads=count,
-                    blocks=8,
-                    submode="barrier",
-                    active_blocks=8,
-                )
-            continue
-        if name in JOINT_FAMILIES:
-            cluster_size = call.get("joint_cluster_size", 1)
-            if cluster_size != 1:
-                from ._joint_profile import JOINT_MODES, validate_cluster_geometry
-
-                validate_cluster_geometry(blocks, threads, cluster_size)
-                modes = {value: mode for mode, value in JOINT_MODES.items()}
-                for mode, active in profile_records(
-                    name, blocks, cluster_size=cluster_size
-                ):
+            is_tp16_ring16 = (
+                name == "dcp_ring"
+                and query.world_size == 16
+                and int(call.get("block_limit", 8)) == 16
+            )
+            phys_blocks = 16 if (is_dcp8_pix or is_tp16_ring16) else 8
+            active_choices = (
+                (8, 16) if is_dcp8_pix else ((16,) if is_tp16_ring16 else (8,))
+            )
+            for active in active_choices:
+                for count in counts:
                     yield CollectiveConfig(
                         implementation=name,
-                        threads=threads,
-                        blocks=blocks,
-                        submode=modes[mode],
+                        threads=count,
+                        blocks=phys_blocks,
+                        submode="barrier",
                         active_blocks=active,
                     )
-                continue
-            for count_threads in (32, 64, 128, 256, 512):
-                for mode in JOINT_FAMILIES[name]:
-                    units = int(call["size_packs"])
-                    if mode in ("bulk_push", "bulk_pull"):
-                        units = -(-units // query.world_size)
-                    covering = max(1, -(-units // count_threads))
-                    for active in dict.fromkeys(
-                        min(count, blocks)
-                        for count in (1, 2, 4, 8, 16, 32, 36, blocks, covering)
-                    ):
-                        yield CollectiveConfig(
-                            implementation=name,
-                            threads=count_threads,
-                            blocks=blocks,
-                            submode=mode,
-                            active_blocks=active,
-                        )
             continue
         yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
         if (
@@ -173,17 +172,20 @@ def _configs(query, device=None):
         ):
             from .pcie_oneshot import _MAX_BLOCKS
 
+            max_blocks = _MAX_BLOCKS
+            if name in ("remote_push_full", "remote_push_rsag"):
+                max_blocks = max(
+                    _MAX_BLOCKS,
+                    int(payload["setup"].get("payload_ready_max_blocks", _MAX_BLOCKS)),
+                )
+            base_grids = (1, 2, 4, 8, 16, 32, _MAX_BLOCKS)
+            if max_blocks > _MAX_BLOCKS:
+                base_grids = (*base_grids, max_blocks)
             units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
             for count_threads in (32, 64, 128, 256, 512):
                 grids = (
-                    1,
-                    2,
-                    4,
-                    8,
-                    16,
-                    32,
-                    _MAX_BLOCKS,
-                    min(_MAX_BLOCKS, max(1, -(-units // count_threads))),
+                    *base_grids,
+                    min(max_blocks, max(1, -(-units // count_threads))),
                 )
                 for count_blocks in dict.fromkeys(grids):
                     yield CollectiveConfig(
@@ -268,8 +270,18 @@ def _efficient_plain_grid(query, value):
         return True
     from .pcie_oneshot import _MAX_BLOCKS
 
+    max_blocks = _MAX_BLOCKS
+    if name in ("remote_push_full", "remote_push_rsag"):
+        max_blocks = max(
+            _MAX_BLOCKS,
+            int(
+                query.alternatives[name]["setup"].get(
+                    "payload_ready_max_blocks", _MAX_BLOCKS
+                )
+            ),
+        )
     # Retain maximum grids at every thread count even for arbitrarily large payloads.
-    if value["blocks"] == _MAX_BLOCKS:
+    if value["blocks"] == max_blocks:
         return True
     units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
     # Only exclude extreme serialization; idle blocks can affect synchronization latency.
@@ -342,6 +354,26 @@ def _validate_query(query, device):
         NATIVE.validate_query(native, device)
         if (native.world_size, native.rank) != (query.world_size, query.rank):
             raise ValueError("native alternatives must use the same rank group")
+        if name in ("dcp_route_separate", "dcp_route_row") and (
+            query.operation != "all_gather_pair_kimi_topk"
+            or query.world_size != 16
+            or native.call.get("route_transport")
+            != {"dcp_route_separate": "separate", "dcp_route_row": "row"}[name]
+        ):
+            raise ValueError("Kimi row gathering requires a complete four-row route")
+        if name == "twoshot_pairwise" and (
+            query.operation != "all_reduce"
+            or native.surface != "PCIeTwoShotBF16.all_reduce"
+            or native.call.get("payload_schedule") != "pairwise"
+        ):
+            raise ValueError(
+                "pairwise two-shot tuning requires its TP4 native schedule"
+            )
+        if name == "dcp_pairwise" and (
+            query.operation != "lse_reduce_scatter"
+            or native.call.get("payload_schedule") != "pairwise"
+        ):
+            raise ValueError("pairwise LSE tuning requires its DCP4 native schedule")
         if name in ISLAND_VARIANTS and (
             query.operation != "all_reduce"
             or query.world_size != 16
@@ -354,6 +386,7 @@ def _validate_query(query, device):
             if (
                 bool(native.call.get("local_push", False)),
                 bool(native.call.get("cross_island_rsag", False)),
+                bool(native.call.get("cross_island_dma", False)),
             ) != ISLAND_VARIANTS[name]:
                 raise ValueError(
                     "island implementation differs from its compiled protocol"
@@ -369,17 +402,32 @@ def _validate_query(query, device):
             "dcp_phased",
             "dcp_phased_push",
             "dcp_ring",
+            "dcp_switch_push",
             "dcp_recursive",
             "dcp_recursive_ready",
+            "dcp_recursive_outer_first",
+            "dcp_recursive_pix_last",
         ) and (
             query.operation != "all_gather_heads"
-            or query.world_size not in (8, 16)
+            or (
+                query.world_size not in (8, 16)
+                and not (
+                    query.world_size == 4
+                    and name
+                    in ("dcp_ring", "dcp_switch_push", "dcp_recursive_pix_last")
+                )
+            )
+            or (name == "dcp_recursive_outer_first" and query.world_size != 16)
+            or (name == "dcp_switch_push" and query.world_size != 4)
             or not native.surface.endswith(".all_gather_heads")
             or native.call.get("gather_transport")
             != {
                 "dcp_ring": "selected_ring",
+                "dcp_switch_push": "selected_switch_push",
                 "dcp_recursive": "selected_recursive",
                 "dcp_recursive_ready": "selected_recursive_ready",
+                "dcp_recursive_outer_first": "selected_recursive_outer_first",
+                "dcp_recursive_pix_last": "selected_recursive_pix_last",
                 "dcp_phased": "selected_phased_barrier",
                 "dcp_phased_push": "selected_phased_push",
             }[name]
@@ -387,9 +435,14 @@ def _validate_query(query, device):
             raise ValueError("selected gather tuning requires its DCP barrier profile")
 
 
+@lru_cache(maxsize=1)
+def _legal_configs(query, device):
+    return frozenset(_configs(query, device))
+
+
 def _validate_config(query, config, device):
-    if not isinstance(config, CollectiveConfig) or config not in tuple(
-        _configs(query, device)
+    if not isinstance(config, CollectiveConfig) or config not in _legal_configs(
+        query, device
     ):
         raise ValueError(
             "configuration is outside the native collective parameter space"
@@ -441,12 +494,57 @@ def _collective_signature(query):
     )
 
 
-def _family_bucket(query):
+def _grid_bucket(size, identity):
+    step = max(16, (1 << (size.bit_length() - 1)) // 16)
+    return CollectiveBucket(
+        identity=identity,
+        size_bytes=size,
+        limit=8,
+        grid=CollectiveGrid(
+            upper_bytes=-(-size // step) * step,
+            band=(size.bit_length() - 1) // 2,
+        ),
+    )
+
+
+def _island_bucket(query):
+    from math import prod
+
+    signature = _collective_signature(query)
+    sizes = set()
+    for native in signature["alternatives"].values():
+        call, setup = native["call"], native["setup"]
+        inp = call["inp"]
+        if inp["dtype"] != "torch.bfloat16":
+            return None
+        size = prod(inp["shape"]) * 2
+        sizes.add(size)
+        for tensor in (inp, call.get("output")):
+            if tensor is None:
+                continue
+            shape, strides = tensor["shape"], tensor["stride"]
+            if len(shape) != len(strides):
+                return None
+            contiguous_stride = 1
+            for extent, stride in zip(reversed(shape), reversed(strides)):
+                if extent != 1 and stride != contiguous_stride:
+                    return None
+                contiguous_stride *= extent
+            if prod(shape) * 2 != size:
+                return None
+            del tensor["shape"], tensor["stride"]
+        if not setup.get("active_blocks_override") and not setup.get("blocks_override"):
+            del call["active_blocks"]
+    if len(sizes) != 1:
+        raise ValueError("collective alternatives disagree on payload size")
+    return _grid_bucket(sizes.pop(), dict(version=2, signature=signature))
+
+
+def _bucket(query):
     if query.operation != "all_reduce":
         return None
     if any(name in query.alternatives for name in ISLAND_VARIANTS):
-        # Retain independent measurements for each message shape and fixed grid.
-        return None
+        return _island_bucket(query)
     from math import prod
 
     alternatives = {}
@@ -455,7 +553,12 @@ def _family_bucket(query):
         call, setup = payload["call"], payload["setup"]
         if call["dtype"] not in ("float16", "bfloat16"):
             return None
-        sizes.add(prod(call["shape"] if name == "twoshot" else setup["shape"]) * 2)
+        shape = (
+            call["shape"]
+            if payload["surface"] == "PCIeTwoShotBF16.all_reduce"
+            else setup["shape"]
+        )
+        sizes.add(prod(shape) * 2)
         alternatives[name] = dict(
             surface=payload["surface"],
             topology=payload["topology"],
@@ -472,34 +575,33 @@ def _family_bucket(query):
                 if field in setup
             },
         )
-        if "joint_cluster_size" in call:
-            alternatives[name]["joint_cluster_size"] = call["joint_cluster_size"]
+        if call.get("has_addend", False):
+            alternatives[name]["has_addend"] = True
+        if setup.get("payload_ready_max_blocks", 36) > 36:
+            alternatives[name]["payload_ready_max_blocks"] = int(
+                setup["payload_ready_max_blocks"]
+            )
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     size = sizes.pop()
-    units = -(-size // 8192)
-    ladder = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128)
-    upper = next((value for value in ladder if value >= units), None)
-    if upper is None:
-        upper = 1 << (units - 1).bit_length()
-    return (
-        "implementation",
-        dict(
-            version=1,
-            operation=query.operation,
-            world_size=query.world_size,
-            inplace=query.inplace,
-            upper_bytes=upper * 8192,
-            alternatives=alternatives,
-        ),
-        size,
+    identity = dict(
+        operation=query.operation,
+        world_size=query.world_size,
+        inplace=query.inplace,
+        alternatives=alternatives,
     )
+    if "twoshot" in alternatives:
+        call = query.alternatives["twoshot"]["call"]
+        identity["row_elems"] = call["row_elems"]
+        if call["transport"] == "pull":
+            identity["twoshot_transport"] = "pull"
+    return _grid_bucket(size, dict(version=2, **identity))
 
 
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
-    candidate_contract_version=6,
+    candidate_contract_version=14,
     config_schema_version=2,
     query_fields=frozenset(
         ("operation", "world_size", "rank", "alternatives", "default", "inplace")
@@ -529,7 +631,7 @@ TUNING = TuningContract(
     ),
     parameters=_parameters,
     collective_signature=_collective_signature,
-    collective_family_bucket=_family_bucket,
+    collective_bucket=_bucket,
     equivalence_key=_equivalence_key,
 )
 
@@ -570,16 +672,35 @@ def plan(
         call["blocks" if "blocks" in call else "block_limit"] = config.blocks
         if config.implementation in ISLAND_VARIANTS:
             call["active_blocks"] = config.active_blocks
-        if config.implementation in JOINT_FAMILIES or config.implementation in (
+        if config.implementation in (
             "dcp_phased",
             "dcp_phased_push",
             "dcp_ring",
+            "dcp_switch_push",
+            "dcp_island",
+            "dcp_island_pipe",
             "dcp_recursive",
             "dcp_recursive_ready",
+            "dcp_recursive_outer_first",
+            "dcp_recursive_pix_last",
         ):
             call.update(submode=config.submode, active_blocks=config.active_blocks)
         q = replace(q, call=FrozenMapping(call))
         return _provider(q.surface).plan(q, runtime=runtime)
+
+    memory_by_implementation = {
+        name: _provider(q.surface).plan(q, runtime=runtime)._memory_requirements
+        for name, (q, runtime) in alternatives.items()
+    }
+    first_memory = next(iter(memory_by_implementation.values()))
+    if isinstance(first_memory, FixedMemoryRequirements) and all(
+        memory == first_memory for memory in memory_by_implementation.values()
+    ):
+        memory = first_memory
+    else:
+
+        def memory(config, device):
+            return memory_by_implementation[config.implementation](config, device)
 
     return Plan(
         contract=TUNING,
@@ -589,9 +710,7 @@ def plan(
         _compile_jobs=lambda config, device: native(config)._compile_jobs(
             config, device
         ),
-        _memory_requirements=lambda config, device: native(config)._memory_requirements(
-            config, device
-        ),
+        _memory_requirements=memory,
         _materialize=lambda selection, device: native(selection.config)._materialize(
             selection, device
         ),
@@ -648,8 +767,6 @@ def oneshot_alternatives(query, runtime):
             <= int(query.setup["eager_storage_shards"]) * capacity
         ):
             modes += ["remote_push_full", "remote_push_rsag"]
-            if query.setup.get("joint_max_blocks", 0) > 0:
-                modes += list(JOINT_FAMILIES)
     elif query.world_size == 4:
         modes += ["stage_remote_push"]
         # The payload-ready fused specialization uses an isolated incoming region.
@@ -668,13 +785,6 @@ def oneshot_alternatives(query, runtime):
             call.update(threads=128, blocks=min(36, -(-call["size_packs"] // 128)))
         if field == "transport" and mode in ("remote_push_full", "remote_push_rsag"):
             call.update(threads=256, blocks=16)
-        if mode in JOINT_FAMILIES:
-            call.update(
-                threads=256,
-                blocks=query.setup["joint_max_blocks"],
-                submode=JOINT_FAMILIES[mode][0],
-                active_blocks=min(16, query.setup["joint_max_blocks"]),
-            )
         if mode not in alternatives:
             alternatives[mode] = (replace(query, call=FrozenMapping(call)), runtime)
     return alternatives

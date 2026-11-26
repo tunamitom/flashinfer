@@ -17,6 +17,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
+    FixedMemoryRequirements,
     FrozenMapping,
     MemoryRequirements,
     PersistentMemory,
@@ -24,13 +25,14 @@ from b12x.preparation import (
     PreparedCall,
 )
 
-from ._tuning import PcieConfig, PcieQuery, TUNING
+from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, TUNING
 from .pcie_dcp_a2a import resolve_lse_base
 
 _DCP_SURFACES = frozenset(
     {
         "DcpAllToAll.lse_reduce_scatter",
         "DcpAllToAll.all_gather_heads",
+        "DcpAllToAll.all_gather_varlen",
         "DcpAllToAll.all_gather_pair",
         "DcpAllToAll.all_gather_pair_kimi_topk",
         "DcpAllToAll.kimi_topk16",
@@ -95,6 +97,21 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             "blocks_override": int(runtime._block_limit_override),
         }
     )
+    if surface.endswith(".all_gather_varlen"):
+        from ._gather_preparation import validate_varlen_buffers
+
+        output, counts = call["out"], call["counts"]
+        validate_varlen_buffers(runtime, output, counts)
+        return PcieQuery(
+            surface=surface,
+            world_size=runtime.world_size,
+            rank=runtime.rank,
+            topology="pcie_ipc",
+            setup=setup,
+            call=FrozenMapping(
+                {"capacity": output.shape[1], "bank_bytes": call["bank_bytes"]}
+            ),
+        )
     requested_threads = int(call.get("threads", 256))
     requested_blocks = int(call.get("block_limit", 16))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
@@ -124,17 +141,29 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             and value.data_ptr() < out.data_ptr() + out.nbytes
             and out.data_ptr() < value.data_ptr() + value.nbytes
         )
+        gather_transport = call.get("gather_transport", "barrier")
+        has_gate = bool(call.get("has_gate", call.get("gate") is not None))
+        if has_gate and gather_transport not in ("barrier", "word_exchange"):
+            raise ValueError(
+                "gated all_gather_heads requires barrier or word_exchange transport"
+            )
         metadata.update(
             dtype=str(value.dtype),
             shape=tuple(value.shape),
             stride=tuple(value.stride()),
-            gather_transport="barrier",
+            gather_transport=gather_transport,
             disjoint_output=not overlaps,
             word_aligned=value.data_ptr() % 4 == 0
             and (out is None or out.data_ptr() % 4 == 0),
             pack_aligned=value.data_ptr() % 16 == 0
             and (out is None or out.data_ptr() % 16 == 0),
         )
+        if has_gate:
+            metadata["has_gate"] = True
+        if "submode" in call:
+            metadata["submode"] = call["submode"]
+        if "active_blocks" in call:
+            metadata["active_blocks"] = int(call["active_blocks"])
     elif surface.endswith("all_gather_pair"):
         from .pcie_dcp_a2a import _pair_outputs_disjoint
 
@@ -154,7 +183,25 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             ),
         )
     elif surface.endswith("all_gather_pair_kimi_topk"):
-        metadata["threads"] = 512
+        if (down := call.get("local_down")) is not None and down.shape[0] != 1:
+            from .pcie_dcp_a2a import _check_four_row_route
+
+            _check_four_row_route(
+                runtime,
+                down,
+                call["local_router"],
+                call["correction_bias"],
+                call.get("out_down"),
+                call.get("out_logits"),
+                call.get("topk_weights"),
+                call.get("topk_ids"),
+            )
+            threads, _ = runtime._resolve_launch_config(threads=512, block_limit=1)
+            metadata.update(
+                rows=int(down.shape[0]), route_transport="separate", threads=threads
+            )
+        else:
+            metadata["threads"] = 512
         metadata["row_blocks"] = call.get("row_blocks", 1)
         metadata["load_batch"] = call.get("load_batch", 1)
     elif surface.endswith("kimi_topk16"):
@@ -196,6 +243,12 @@ def compile_dcp_surface(query_payload, ordinal):
         if surface == "kimi_topk16" or surface.endswith("kimi_topk16"):
             return {False: cute._get_compiled_kimi_topk16(int(call["threads"]))}
         if surface.endswith("lse_reduce_scatter"):
+            pairwise = call.get("payload_schedule") == "pairwise"
+            hier_dcp8 = (
+                query.world_size in (4, 8)
+                and not pairwise
+                and int(query.setup["head_dim"]) == 512
+            )
             return {
                 slot: cute._get_compiled_lse_reduce_scatter(
                     query.world_size,
@@ -203,10 +256,13 @@ def compile_dcp_surface(query_payload, ordinal):
                     call["dtype"],
                     int(call["threads"]),
                     slot,
+                    pairwise,
+                    hier_dcp8,
                 )
                 for slot in (False, True)
             }
         if surface.endswith("all_gather_heads"):
+            has_gate = bool(call.get("has_gate", False))
             if call.get("gather_transport") == "word_exchange":
                 from ._word_exchange import compile_word_exchange
 
@@ -219,15 +275,33 @@ def compile_dcp_surface(query_payload, ordinal):
                     int(call["threads"]),
                     int(call["block_limit"]),
                     int(query.setup["exchange_chunks"]),
+                    has_gate=has_gate,
                 )
                 return {False: program, True: program}
             return {
                 slot: cute._get_compiled_all_gather_heads(
-                    query.world_size, query.rank, int(call["threads"]), slot
+                    query.world_size,
+                    query.rank,
+                    int(call["threads"]),
+                    slot,
+                    has_gate=has_gate,
                 )
                 for slot in (False, True)
             }
         if surface.endswith("all_gather_pair_kimi_topk"):
+            if (rows := int(call.get("rows", 1))) > 1:
+                from ._kimi_route_cute import compile_four_row_route
+
+                return {
+                    slot: compile_four_row_route(
+                        query.rank,
+                        slot,
+                        call["route_transport"] == "row",
+                        call["threads"],
+                        rows=rows,
+                    )
+                    for slot in (False, True)
+                }
             return {
                 slot: cute._get_compiled_all_gather_pair(
                     query.world_size, query.rank, 512, slot, True
@@ -307,12 +381,14 @@ class _DcpExecutionState:
                 block_limit=call.get("block_limit", self.query.call["block_limit"]),
             )
         if surface.endswith("all_gather_heads"):
+            gate_kwargs = {"gate": call["gate"]} if call.get("gate") is not None else {}
             return self.runtime._all_gather_heads_on_device(
                 call["local_input"],
                 call.get("out"),
                 state=self,
                 threads=call.get("threads", self.query.call["threads"]),
                 block_limit=call.get("block_limit", self.query.call["block_limit"]),
+                **gate_kwargs,
             )
         if surface.endswith("all_gather_pair_kimi_topk"):
             return self.runtime._all_gather_pair_kimi_topk_on_device(
@@ -322,6 +398,7 @@ class _DcpExecutionState:
                 call.get("out_down"),
                 call.get("topk_weights"),
                 call.get("topk_ids"),
+                out_logits=call.get("out_logits"),
                 state=self,
             )
         if surface.endswith("all_gather_pair"):
@@ -395,10 +472,24 @@ def plan(
             query, runtime=runtime, invocation=invocation, override=override
         )
 
+    if query.surface.endswith(".all_gather_varlen"):
+        from ._gather_preparation import varlen_plan
+
+        return varlen_plan(
+            query, runtime=runtime, invocation=invocation, override=override
+        )
+
     def materialize(selection, device):
         launchers = load_programs(
             compile_dcp_surface(TUNING.encode_query(query), device.ordinal)
         )
+        if query.call.get("payload_schedule") == "pairwise":
+            from ._launch_geometry import validate_cluster_residency
+
+            for launcher in launchers.values():
+                validate_cluster_residency(
+                    launcher, PAIRWISE_BLOCKS, PAIRWISE_THREADS, PAIRWISE_BLOCKS
+                )
         return _DcpExecutionState(query, runtime, MappingProxyType(dict(launchers)))
 
     owned = getattr(runtime, "_owned_buffers", ())
@@ -419,14 +510,16 @@ def plan(
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),
-        _memory_requirements=lambda config, device: MemoryRequirements(
-            persistent=(
-                ()
-                if query.surface == "kimi_topk16"
-                else (
-                    PersistentMemory(
-                        ("pcie-dcp-runtime", id(runtime)), resident, resident
-                    ),
+        _memory_requirements=FixedMemoryRequirements(
+            MemoryRequirements(
+                persistent=(
+                    ()
+                    if query.surface == "kimi_topk16"
+                    else (
+                        PersistentMemory(
+                            ("pcie-dcp-runtime", id(runtime)), resident, resident
+                        ),
+                    )
                 )
             )
         ),

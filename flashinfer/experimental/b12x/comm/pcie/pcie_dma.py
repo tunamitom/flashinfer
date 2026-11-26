@@ -26,7 +26,6 @@ from ._dma_kernels import DmaKernels
 from ._dma_sync_trim import (
     ReplayBindPolicy,
     parse_bind_mode,
-    parse_sync_trim,
     replay_bind_key,
 )
 from ._cuda_ipc import CudaRTLibrary
@@ -269,14 +268,10 @@ class PCIeDmaAllReduce:
             self._fp8_stage_stride = stride
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
-        # N4b (NEON-LEVERS): sync/staging trim of the eager-replay path.  The
-        # trims are numerics-neutral (same launches, same reduction order);
-        # `B12X_PCIE_DMA_SYNC_TRIM=0` restores the legacy ordering and
-        # `B12X_PCIE_DMA_REPLAY_BIND=1` additionally binds replay graphs to the
-        # caller's own buffers (drops the replay path's 2 x payload staging
-        # copies; see _dma_sync_trim).  Both are read once per channel so a
-        # captured graph stays consistent with its channel.
-        self._sync_trim = parse_sync_trim(os.getenv("B12X_PCIE_DMA_SYNC_TRIM"))
+        # `B12X_PCIE_DMA_REPLAY_BIND=1` binds eager-replay graphs to recurring
+        # caller buffer addresses (dropping the replay path's 2x staging copies;
+        # see `_dma_sync_trim`). Read once per channel so captured graphs stay
+        # consistent with their channel.
         self._bind = ReplayBindPolicy(
             parse_bind_mode(os.getenv("B12X_PCIE_DMA_REPLAY_BIND")),
             cap=int(os.getenv("B12X_PCIE_DMA_REPLAY_BIND_MAX", "4")),
@@ -325,6 +320,30 @@ class PCIeDmaAllReduce:
         size_bytes = numel * inp.element_size()
         if size_bytes < self.min_bytes:
             return False
+        return inp.is_contiguous() and size_bytes <= self.max_bytes
+
+    def should_all_gather(self, inp: torch.Tensor) -> bool:
+        if self._closed or inp.device != self.device:
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES:
+            return False
+        numel = inp.numel()
+        if numel <= 0 or numel % 8 != 0:
+            return False
+        size_bytes = numel * inp.element_size()
+        return inp.is_contiguous() and size_bytes <= self.shard_capacity
+
+    def should_reduce_scatter(self, inp: torch.Tensor) -> bool:
+        if self._closed or inp.device != self.device:
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES:
+            return False
+        if inp.ndim < 1 or inp.shape[0] % self.world_size != 0:
+            return False
+        numel = inp.numel()
+        if numel <= 0 or numel % (self.world_size * 8) != 0:
+            return False
+        size_bytes = numel * inp.element_size()
         return inp.is_contiguous() and size_bytes <= self.max_bytes
 
     def prepare_eager_replay(
@@ -419,6 +438,93 @@ class PCIeDmaAllReduce:
         if out is None:
             out = torch.empty_like(inp)
         return state.run(inp, out=out)
+
+    def all_gather(
+        self,
+        inp: torch.Tensor,
+        *,
+        plan: Plan,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Experimental pure Copy-Engine ring all-gather `[shape] -> [world_size, *shape]`.
+
+        Experimental API: opt in by preparing a DMA plan for this channel via
+        ``b12x.comm.pcie.plan(query, runtime=channel)`` and passing the
+        materialized ``plan`` here.
+
+        Limitations:
+            - Supported dtypes: ``torch.bfloat16``, ``torch.float16``, ``torch.float32``.
+            - ``inp`` (and ``out`` when provided) must be contiguous on this
+              channel's CUDA device, with ``inp.numel()`` nonzero and divisible by 8.
+            - ``inp.nbytes`` must not exceed ``self.shard_capacity``.
+            - ``out`` must have shape ``(world_size, *inp.shape)`` and storage
+              strictly disjoint from ``inp`` (in-place / aliased outputs are rejected).
+            - Channel submissions must be serialized across invocations and graphs.
+        """
+
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_all_gather"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        if out is None:
+            out = torch.empty(
+                (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
+            )
+        return state.run_all_gather(inp, out=out)
+
+    def reduce_scatter(
+        self,
+        inp: torch.Tensor,
+        *,
+        plan: Plan,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Experimental Copy-Engine ring reduce-scatter `[world_size * rows, *tail] -> [rows, *tail]`.
+
+        Runs ``world_size - 1`` Copy-Engine peer-copy and ``dma_add`` reduction
+        hops across the channel's preallocated IPC scratch slots and writes
+        this rank's summed shard directly into ``out`` without a trailing
+        all-gather phase.
+
+        Experimental API: opt in by preparing a DMA plan for this channel via
+        ``b12x.comm.pcie.plan(query, runtime=channel)`` and passing the
+        materialized ``plan`` here.
+
+        Limitations:
+            - Supported dtypes: ``torch.bfloat16``, ``torch.float16``, ``torch.float32``.
+            - ``inp`` (and ``out`` when provided) must be contiguous on this
+              channel's CUDA device, with ``inp.ndim >= 1``,
+              ``inp.shape[0] % world_size == 0``, ``inp.numel()`` nonzero, and
+              ``inp.numel() % (world_size * 8) == 0``.
+            - ``inp.nbytes`` must not exceed ``self.max_bytes``.
+            - ``out`` must have shape ``(inp.shape[0] // world_size, *inp.shape[1:])``
+              and storage strictly disjoint from ``inp`` (in-place or aliased
+              outputs are rejected).
+            - Executes lossless ``dma_add`` ring reductions regardless of any
+              compressed ``all_reduce`` wire mode configured on the channel.
+            - Channel submissions must be serialized across invocations and graphs.
+        """
+
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_reduce_scatter"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        if not self.should_reduce_scatter(inp):
+            raise ValueError(
+                "input does not satisfy ring reduce_scatter requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype}, device={inp.device})"
+            )
+        if out is None:
+            out = torch.empty(
+                (inp.shape[0] // self.world_size, *inp.shape[1:]),
+                dtype=inp.dtype,
+                device=self.device,
+            )
+        return state.run_reduce_scatter(inp, out=out)
 
     @contextmanager
     def capture(self, stream: torch.cuda.Stream | None = None):
@@ -596,12 +702,7 @@ class PCIeDmaAllReduce:
         add_done = self._piece_events
         flag_stream = self._flag_stream
         copied = self._copied_events
-        if not self._sync_trim:
-            flag_stream.wait_event(self._input_ready)
-        # N4b (sync trim): the first flag publish is already ordered behind
-        # `copied[slot(0, 0)]`, which the copy stream records after
-        # `wait_event(self._input_ready)` — the extra input-ready edge on the
-        # flag stream is redundant and dropped.
+        flag_stream.wait_event(self._input_ready)
 
         def fp8_scratch_piece(owner: int, step: int, piece: int) -> int:
             return self._scratch_ptr(owner, step) + piece * piece_slice_bytes
@@ -703,8 +804,10 @@ class PCIeDmaAllReduce:
                     self._counter_ptr(self._wait_counters, slot(k, p)),
                     self._counter_ptr(self._wait_done, slot(k, p)),
                 )
-                if not reduce_phase or compressed_reduce:
-                    kernels.dma_wait_flag(*wait[:2])
+                # Always wait in a 1-CTA flag kernel before launching the multi-CTA
+                # reduction kernel so overlapping compute on another stream is not
+                # starved by 64 spin-waiting CTAs.
+                kernels.dma_wait_flag(*wait[:2])
                 if reduce_phase:
                     if compressed_reduce:
                         payload = fp8_scratch_piece(rank, k, p)
@@ -739,7 +842,6 @@ class PCIeDmaAllReduce:
                             scratch_piece(rank, k, p),
                             piece_elems,
                             dtype_code,
-                            wait=wait,
                         )
                 elif compressed_step:
                     payload = fp8_scratch_piece(rank, k, p)
@@ -767,26 +869,243 @@ class PCIeDmaAllReduce:
         # Neighbor handshake so the next call (or graph replay) cannot
         # overwrite scratch a lagging neighbor still reads. The main stream
         # must also drain the copy and flag streams before the op is done.
-        done = steps * pieces
-        if self._sync_trim:
-            # N4b (sync trim): the handshake's "my reads are done" publish is
-            # ordered by this rank's own scratch reads alone (every read of a
-            # received payload — the ring adds and the all-gather forward
-            # copies — runs on `main`), so it fires before draining the send
-            # streams; the receive-side wait below still cannot complete until
-            # the lagging neighbor consumed every send, which is what protects
-            # the next call's scratch writes.
-            kernels.dma_set_flag(
-                self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        # Use a fixed slot below FLAG_SLOTS - 1 (reserved for priming) so
+        # calls with different piece counts never alias done with data slots.
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        done = FLAG_SLOTS - 2
+        kernels.dma_set_flag(
+            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        )
+        kernels.dma_wait_flag(
+            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
+        )
+        return out
+
+    def _run_prepared_all_gather(
+        self, inp: torch.Tensor, *, out: Optional[torch.Tensor], state
+    ) -> torch.Tensor:
+        state.require_runtime(self)
+        torch.cuda.set_device(self.device)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
             )
-            main.wait_stream(copy_stream)
-            main.wait_stream(flag_stream)
-        else:
-            main.wait_stream(copy_stream)
-            main.wait_stream(flag_stream)
-            kernels.dma_set_flag(
-                self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        expected_shape = (self.world_size, *inp.shape)
+        if (
+            out is None
+            or tuple(out.shape) != expected_shape
+            or out.dtype != inp.dtype
+            or out.device != self.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"DMA all_gather output must be contiguous {expected_shape} {inp.dtype}"
             )
+        in_bytes = inp.numel() * inp.element_size()
+        if (
+            inp.data_ptr() < out.data_ptr() + out.nbytes
+            and out.data_ptr() < inp.data_ptr() + in_bytes
+        ):
+            raise ValueError(
+                "DMA all_gather requires disjoint input and output storage"
+            )
+        kernels = self._kernels
+        world = self.world_size
+        rank = self.rank
+        nxt = (rank + 1) % world
+        prv = (rank - 1) % world
+        elem = inp.element_size()
+        shard_elems = inp.numel()
+        shard_bytes = shard_elems * elem
+        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        piece_elems = shard_elems // pieces
+        piece_bytes = piece_elems * elem
+        steps = world - 1
+
+        base = out.data_ptr()
+        in_base = inp.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+        add_done = self._piece_events
+        copied = self._copied_events
+
+        def piece_ptr(chunk: int, piece: int) -> int:
+            return base + chunk * shard_bytes + piece * piece_bytes
+
+        def in_piece_ptr(piece: int) -> int:
+            return in_base + piece * piece_bytes
+
+        def scratch_piece(owner: int, step: int, piece: int) -> int:
+            return self._scratch_ptr(owner, step) + piece * piece_bytes
+
+        def slot(step: int, piece: int) -> int:
+            return step * pieces + piece
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+        # Copy local shard into output[rank] on main while hop 0 P2P runs on CE.
+        kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
+
+        for k in range(steps):
+            send_chunk = (rank - k) % world
+            recv_chunk = (rank - k - 1) % world
+            for p in range(pieces):
+                send_src = in_piece_ptr(p) if k == 0 else piece_ptr(send_chunk, p)
+                send_dst = scratch_piece(nxt, k, p)
+                with torch.cuda.stream(copy_stream):
+                    if k > 0:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(send_dst, send_src, piece_bytes)
+                    copied[slot(k, p)].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[slot(k, p)])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(nxt, slot(k, p)),
+                        self._counter_ptr(self._send_counters, slot(k, p)),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, slot(k, p)),
+                    self._counter_ptr(self._wait_counters, slot(k, p)),
+                )
+                kernels.dma_copy(
+                    piece_ptr(recv_chunk, p),
+                    scratch_piece(rank, k, p),
+                    piece_bytes,
+                )
+                add_done[p].record(main)
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        done = FLAG_SLOTS - 2
+        kernels.dma_set_flag(
+            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        )
+        kernels.dma_wait_flag(
+            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
+        )
+        return out
+
+    def _run_prepared_reduce_scatter(
+        self, inp: torch.Tensor, *, out: Optional[torch.Tensor], state
+    ) -> torch.Tensor:
+        state.require_runtime(self)
+        torch.cuda.set_device(self.device)
+        if not self.should_reduce_scatter(inp):
+            raise ValueError(
+                "input does not satisfy ring reduce_scatter requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype}, device={inp.device})"
+            )
+        expected_shape = (inp.shape[0] // self.world_size, *inp.shape[1:])
+        if (
+            out is None
+            or tuple(out.shape) != expected_shape
+            or out.dtype != inp.dtype
+            or out.device != self.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"DMA reduce_scatter output must be contiguous {expected_shape} {inp.dtype} on {self.device}"
+            )
+        in_ptr = inp.data_ptr()
+        out_ptr = out.data_ptr()
+        in_bytes = inp.numel() * inp.element_size()
+        out_bytes = out.numel() * out.element_size()
+        if in_ptr < out_ptr + out_bytes and out_ptr < in_ptr + in_bytes:
+            raise ValueError(
+                "DMA reduce_scatter requires disjoint input and output storage"
+            )
+        kernels = self._kernels
+        world = self.world_size
+        rank = self.rank
+        nxt = (rank + 1) % world
+        prv = (rank - 1) % world
+        dtype_code = SUPPORTED_DTYPES[inp.dtype]
+        elem = inp.element_size()
+        shard_elems = inp.numel() // world
+        shard_bytes = shard_elems * elem
+        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        piece_elems = shard_elems // pieces
+        piece_bytes = piece_elems * elem
+        steps = world - 1
+
+        in_base = in_ptr
+        out_base = out_ptr
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+        add_done = self._piece_events
+        copied = self._copied_events
+
+        def in_piece_ptr(chunk: int, piece: int) -> int:
+            return in_base + chunk * shard_bytes + piece * piece_bytes
+
+        def out_piece_ptr(piece: int) -> int:
+            return out_base + piece * piece_bytes
+
+        def recv_scratch_piece(owner: int, step: int, piece: int) -> int:
+            return self._scratch_ptr(owner, step) + piece * piece_bytes
+
+        def accum_scratch_piece(owner: int, step: int, piece: int) -> int:
+            # Slots [0 .. world - 2] receive peer payloads; slots
+            # [world - 1 .. 2 * world - 4] hold intermediate partial sums when world > 2.
+            return self._scratch_ptr(owner, (world - 1) + step) + piece * piece_bytes
+
+        def slot(step: int, piece: int) -> int:
+            return step * pieces + piece
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        for k in range(steps):
+            # Offset starting chunk by -1 so the final hop (k = world - 2) reduces chunk rank.
+            send_chunk = (rank - 1 - k) % world
+            recv_chunk = (rank - 2 - k) % world
+            final_step = k == steps - 1
+            for p in range(pieces):
+                send_src = (
+                    in_piece_ptr(send_chunk, p)
+                    if k == 0
+                    else accum_scratch_piece(rank, k - 1, p)
+                )
+                send_dst = recv_scratch_piece(nxt, k, p)
+                with torch.cuda.stream(copy_stream):
+                    if k > 0:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(send_dst, send_src, piece_bytes)
+                    copied[slot(k, p)].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[slot(k, p)])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(nxt, slot(k, p)),
+                        self._counter_ptr(self._send_counters, slot(k, p)),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, slot(k, p)),
+                    self._counter_ptr(self._wait_counters, slot(k, p)),
+                )
+                dst_ptr = (
+                    out_piece_ptr(p) if final_step else accum_scratch_piece(rank, k, p)
+                )
+                kernels.dma_add(
+                    dst_ptr,
+                    in_piece_ptr(recv_chunk, p),
+                    recv_scratch_piece(rank, k, p),
+                    piece_elems,
+                    dtype_code,
+                )
+                add_done[p].record(main)
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        done = FLAG_SLOTS - 2
+        kernels.dma_set_flag(
+            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        )
         kernels.dma_wait_flag(
             self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
         )

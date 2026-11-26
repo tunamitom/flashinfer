@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 if TYPE_CHECKING:
     from b12x._lib.compile_pool import CompileJob
     from b12x._lib.scratch import ScratchBufferSpec
+    from ._collective import _CollectiveCalibrationRecord
     from .device import DetectedDevice
     from .tuning import TuningContract
 
@@ -260,6 +261,22 @@ class MemoryRequirements:
         return cls(
             scratch=scratch, persistent=tuple(combined._persistent_by_key().values())
         )
+
+
+@dataclass(frozen=True)
+class FixedMemoryRequirements:
+    """Memory owned by a fixed binding, independent of configuration and plan state."""
+
+    requirements: MemoryRequirements
+
+    def __post_init__(self):
+        if not isinstance(self.requirements, MemoryRequirements):
+            raise TypeError("fixed memory requires MemoryRequirements")
+        self.requirements._persistent_by_key()
+        hash(self.requirements)
+
+    def __call__(self, config, device):
+        return self.requirements
 
 
 @dataclass(frozen=True)
@@ -598,6 +615,7 @@ class _Prepared:
     device: DetectedDevice
     finalist_policy: FinalistPolicy | None = None
     finalists: tuple[FinalistRecord, ...] = ()
+    collective_tuning: _CollectiveCalibrationRecord | None = None
     variants: Mapping[int, Plan] | None = None
     scratch: tuple[ScratchBufferSpec, ...] | None = None
     users: list = field(default_factory=list)

@@ -7,7 +7,8 @@ from dataclasses import replace
 from math import prod
 
 from b12x.preparation import FrozenMapping, Plan
-from ._tuning import PcieConfig, PcieQuery, TUNING
+from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, TUNING
+
 from ._collective_tuning import CollectiveConfig
 
 
@@ -49,7 +50,19 @@ def _selected_gather_query(query, transport, thread_counts):
 
     call, setup = query.call, query.setup
     if (
-        query.world_size not in (8, 16)
+        call.get("has_gate", False)
+        or (
+            query.world_size not in (8, 16)
+            and not (
+                query.world_size == 4
+                and transport
+                in (
+                    "selected_ring",
+                    "selected_switch_push",
+                    "selected_recursive_pix_last",
+                )
+            )
+        )
         or not query.surface.endswith(".all_gather_heads")
         or not call.get("disjoint_output", False)
         or not call.get("pack_aligned", False)
@@ -57,6 +70,24 @@ def _selected_gather_query(query, transport, thread_counts):
         or (setup.get("threads_override", 0) and call["threads"] not in thread_counts)
     ):
         return None
+    element_bytes = 1 if call["dtype"] == "torch.float8_e4m3fn" else 2
+    payload_bytes = prod(call["shape"]) * element_bytes
+    default_blocks = (
+        16
+        if (
+            not setup.get("blocks_override", 0)
+            and (
+                (transport == "selected_recursive_pix_last" and query.world_size == 8)
+                or (transport == "selected_switch_push" and query.world_size == 4)
+                or (
+                    transport == "selected_ring"
+                    and query.world_size == 16
+                    and payload_bytes >= 65536
+                )
+            )
+        )
+        else 8
+    )
     selected = replace(
         query,
         call=FrozenMapping(
@@ -66,9 +97,9 @@ def _selected_gather_query(query, transport, thread_counts):
                 threads=call["threads"]
                 if call["threads"] in thread_counts
                 else thread_counts[0],
-                block_limit=8,
+                block_limit=default_blocks,
                 submode="barrier",
-                active_blocks=8,
+                active_blocks=default_blocks,
             )
         ),
     )
@@ -89,7 +120,8 @@ def plan(
     """Declare native work; neither topology nor a communicator is constructed.
 
     DCP head gather and LSE reduce-scatter expose launch candidates on TP2–8.
-    TP16 head gather also races phased, ring, and recursive-doubling profiles.
+    Head gather races ring profiles on TP4/8/16 and phased and recursive
+    profiles on TP8/16. TP4 LSE and push two-shot also race pairwise schedules.
     IslandRS reductions tune threads and active CTA counts while retaining a
     fixed physical grid and resource owner. Other low-level declarations retain their explicit configuration.
     ``AllReduce.plan`` composes eligible one-shot and two-shot transports.
@@ -109,15 +141,14 @@ def plan(
         flags = (
             query.call.get("local_push", False),
             query.call.get("cross_island_rsag", False),
+            query.call.get("cross_island_dma", False),
         )
-        if any(type(value) is not bool for value in flags):
-            raise TypeError("island protocol choices must be booleans")
         default = next(
             name for name, value in ISLAND_VARIANTS.items() if value == flags
         )
         alternatives = {default: (query, runtime)}
         if not query.setup.get("threads_override", False):
-            for name, (push, scattered) in ISLAND_VARIANTS.items():
+            for name, (push, scattered, dma) in ISLAND_VARIANTS.items():
                 alternatives[name] = (
                     replace(
                         query,
@@ -126,6 +157,7 @@ def plan(
                                 **query.call,
                                 "local_push": push,
                                 "cross_island_rsag": scattered,
+                                "cross_island_dma": dma,
                             }
                         ),
                     ),
@@ -138,6 +170,38 @@ def plan(
             invocation=invocation,
             override=override,
         )
+    if (
+        runtime is not None
+        and query.surface.endswith(".all_gather_pair_kimi_topk")
+        and query.call.get("rows", 1) > 1
+        and not isinstance(override, PcieConfig)
+    ):
+        from ._collective_tuning import plan as collective_plan
+
+        rows = int(query.call["rows"])
+        alternatives = {
+            "dcp_route_separate": (
+                replace(query, call=FrozenMapping(dict(query.call, block_limit=1))),
+                runtime,
+            )
+        }
+        if query.call["threads"] == 512:
+            alternatives["dcp_route_row"] = (
+                replace(
+                    query,
+                    call=FrozenMapping(
+                        dict(query.call, route_transport="row", block_limit=rows)
+                    ),
+                ),
+                runtime,
+            )
+        return collective_plan(
+            alternatives,
+            default="dcp_route_separate",
+            invocation=invocation,
+            override=override,
+        )
+
     from ._gather_preparation import GATHER_MODES
 
     if query.surface.endswith(".all_gather_heads") and (
@@ -159,12 +223,41 @@ def plan(
         from ._collective_tuning import plan as collective_plan
 
         alternatives = {"dcp": (query, runtime)}
+        if (
+            query.world_size == 4
+            and query.surface.endswith(".lse_reduce_scatter")
+            and not query.setup.get("threads_override", 0)
+            and not query.setup.get("blocks_override", 0)
+        ):
+            alternatives["dcp_pairwise"] = (
+                replace(
+                    query,
+                    call=FrozenMapping(
+                        dict(
+                            query.call,
+                            threads=PAIRWISE_THREADS,
+                            block_limit=PAIRWISE_BLOCKS,
+                            payload_schedule="pairwise",
+                        )
+                    ),
+                ),
+                runtime,
+            )
         specializations = [
             ("dcp_phased", "selected_phased_barrier", (128, 256, 512)),
-            ("dcp_ring", "selected_ring", (128,)),
+            ("dcp_ring", "selected_ring", (128, 512)),
             ("dcp_recursive", "selected_recursive", (128,)),
             ("dcp_recursive_ready", "selected_recursive_ready", (128,)),
+            ("dcp_recursive_pix_last", "selected_recursive_pix_last", (128, 256, 512)),
         ]
+        if query.world_size == 4:
+            specializations.append(
+                ("dcp_switch_push", "selected_switch_push", (128, 256, 512))
+            )
+        if query.world_size == 16:
+            specializations.append(
+                ("dcp_recursive_outer_first", "selected_recursive_outer_first", (128,))
+            )
         if query.world_size == 8:
             specializations.append(("dcp_phased_push", "selected_phased_push", (128,)))
         for name, transport, threads in specializations:

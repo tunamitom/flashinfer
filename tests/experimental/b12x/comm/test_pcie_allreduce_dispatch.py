@@ -301,20 +301,35 @@ def test_tp10_unqualified_declarations_preserve_hierarchy(
     assert manager.algorithm == "hierarchical"
 
 
+def _oneshot_plan_runtime(world):
+    native = SimpleNamespace(
+        eager_buffer_bytes=16384, transport_policy=(False, False, True, True, False)
+    )
+    runtime = SimpleNamespace(
+        rank=0,
+        world_size=world,
+        device=torch.device("cpu"),
+        single_channel=True,
+        rank_data=torch.empty(128, dtype=torch.uint8),
+        _ptr=1,
+        _ext=SimpleNamespace(_state=lambda ptr: native, meta_size=lambda: 256),
+        _sentinel_supported=True,
+        _owned_buffers=[object()],
+    )
+    runtime._prepared_channel_for_stream = lambda stream, channel: runtime
+    return runtime
+
+
 @pytest.mark.parametrize("world", (2, 4))
-@pytest.mark.parametrize("joint_blocks", (0, 64))
-@pytest.mark.parametrize("option", (None, False, True))
-def test_public_plan_requires_explicit_joint_opt_in(
-    monkeypatch, world, joint_blocks, option
-):
-    from b12x.comm.pcie import _preparation
-    from b12x.comm.pcie._joint_profile import JOINT_FAMILIES
+def test_public_plan_exposes_static_transports(monkeypatch, world):
+    from b12x.comm.pcie import _oneshot_preparation, _preparation
     from b12x.comm.pcie._tuning import PcieQuery
     from b12x.preparation import FrozenMapping, autotune_effort
 
-    runtime = SimpleNamespace(rank=0, world_size=world, device=torch.device("cpu"))
-    runtime.single_channel = True
-    runtime._prepared_channel_for_stream = lambda stream, channel: runtime
+    runtime = _oneshot_plan_runtime(world)
+    rank_bytes, slab_bytes, slabs = _oneshot_preparation._owned_resident_layout(
+        runtime, _oneshot_preparation._state(runtime)
+    )
     manager = dispatch.PCIeAllReduce(runtime, "oneshot")
     query = PcieQuery(
         surface="OneshotAllReduce.all_reduce",
@@ -340,32 +355,25 @@ def test_public_plan_requires_explicit_joint_opt_in(
                 eager_buffer_bytes=16384,
                 eager_storage_shards=1 + 2 * (world - 1) + world,
                 variants=((False, 0), (True, 0), (True, 1)),
-                joint_max_blocks=joint_blocks,
+                rank_data_nbytes=rank_bytes,
+                owned_slab_nbytes=slab_bytes,
+                owned_slab_count=slabs,
             )
         ),
     )
     monkeypatch.setattr(_preparation, "query_from_runtime", lambda *a, **k: query)
-    options = {} if option is None else {"joint_only": option}
-    if option and not joint_blocks:
-        with pytest.raises(ValueError, match="provisioned BF16 joint channel"):
-            manager.plan(torch.empty(256, dtype=torch.bfloat16), **options)
-        return
-    plan = manager.plan(torch.empty(256, dtype=torch.bfloat16), **options)
-    expected = (
-        set(JOINT_FAMILIES)
-        if option
-        else {
-            "pull",
-            "remote_push_ll",
-            "remote_push_simple",
-            "remote_push_full",
-            "remote_push_rsag",
-        }
-    )
-    if not option and world == 2:
+    plan = manager.plan(torch.empty(256, dtype=torch.bfloat16))
+    expected = {
+        "pull",
+        "remote_push_ll",
+        "remote_push_simple",
+        "remote_push_full",
+        "remote_push_rsag",
+    }
+    if world == 2:
         expected |= {"tp2_remote_push", "tp2_remote_push_simple"}
     assert set(plan.query.alternatives) == expected
-    assert plan.query.default.implementation == ("joint_latency" if option else "pull")
+    assert plan.query.default.implementation == "pull"
     with autotune_effort("default"):
         configs = tuple(
             config
@@ -375,3 +383,83 @@ def test_public_plan_requires_explicit_joint_opt_in(
         )
     assert {config.implementation for config in configs} == expected
     assert len(configs) > len(expected)
+
+
+@pytest.mark.parametrize("cc,sms", [((12, 0), 148), ((12, 1), 148), ((12, 0), 32)])
+@pytest.mark.parametrize("transport", ["pull", "push"])
+@pytest.mark.parametrize("prefer_twoshot", [False, True])
+def test_tp4_plan_only_offers_pairwise_for_push(
+    monkeypatch, transport, prefer_twoshot, cc, sms
+):
+    from b12x.comm.pcie import _preparation, _collective_tuning
+    from b12x.comm.pcie._tuning import PcieQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping, autotune_effort
+
+    device = DeviceIdentity("nvidia", cc, sms, "synthetic device")
+    monkeypatch.setattr(
+        dispatch, "detect_device", lambda d: SimpleNamespace(identity=device)
+    )
+    runtime = _oneshot_plan_runtime(4)
+    twoshot = SimpleNamespace(
+        accepts=lambda inp: True, rank=0, world_size=4, device=runtime.device
+    )
+    manager = dispatch.PCIeAllReduce(runtime, "oneshot", bf16_twoshot=twoshot)
+    monkeypatch.setattr(manager, "_use_bf16_twoshot", lambda *args: prefer_twoshot)
+
+    def query(owner, *, surface, call):
+        shape = tuple(call["inp"].shape)
+        if owner is twoshot:
+            setup = dict(slab_nbytes=16384, push_shard_nbytes=512)
+        else:
+            setup = dict(shape=shape)
+        return PcieQuery(
+            surface=surface,
+            world_size=4,
+            rank=0,
+            topology="pcie_ipc",
+            call=FrozenMapping(
+                dict(
+                    transport=transport if owner is twoshot else "pull",
+                    stage_input=True,
+                    threads=128,
+                    blocks=8,
+                    block_limit=8,
+                    dtype="bfloat16",
+                    shape=shape,
+                    row_elems=4096,
+                    size_packs=call["inp"].numel() // 8,
+                )
+            ),
+            setup=FrozenMapping(setup),
+        )
+
+    monkeypatch.setattr(_preparation, "query_from_runtime", query)
+    monkeypatch.setattr(
+        _collective_tuning, "oneshot_alternatives", lambda q, r: {"pull": (q, r)}
+    )
+    plan = manager.plan(torch.empty(256, dtype=torch.bfloat16))
+    admitted = transport == "push" and cc == (12, 0) and sms >= 64
+    assert ("twoshot_pairwise" in plan.query.alternatives) == admitted
+    assert "twoshot" in plan.query.alternatives
+    assert "pull" in plan.query.alternatives
+    bucket = plan.contract.collective_bucket(plan.query)
+    assert bucket.size_bytes == 512
+    assert bucket.grid.upper_bytes == 512
+    assert set(bucket.identity["alternatives"]) == set(plan.query.alternatives)
+    larger = manager.plan(torch.empty(512, dtype=torch.bfloat16))
+    larger_bucket = larger.contract.collective_bucket(larger.query)
+    assert larger_bucket.size_bytes == 1024
+    assert larger_bucket.identity == bucket.identity
+    expected = "twoshot" if prefer_twoshot else "pull"
+    assert plan.query.default.implementation == expected
+    with autotune_effort("default"):
+        configs = [
+            c
+            for _, c in plan.contract.iterate(
+                plan.contract.configure(plan.query, device=device)
+            )
+        ]
+    assert {c.implementation for c in configs} == set(plan.query.alternatives)
+    with autotune_effort("off"):
+        configured = plan.contract.configure(plan.query, device=device)
+    assert configured.default.implementation == expected

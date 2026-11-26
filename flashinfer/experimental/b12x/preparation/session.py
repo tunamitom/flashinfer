@@ -23,8 +23,9 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from filelock import Timeout
 
@@ -54,6 +55,7 @@ from .types import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
     CollectiveTuningRequirement,
+    FixedMemoryRequirements,
     FrozenMapping,
     MemoryRequirements,
     Plan,
@@ -74,6 +76,10 @@ from .types import (
     _set_lazy_preparer,
     call_scope,
 )
+
+if TYPE_CHECKING:
+    from ._collective import _CollectiveCalibration, _CollectiveCalibrationRecord
+
 
 logger = logging.getLogger("b12x.preparation")
 
@@ -104,11 +110,17 @@ class _Obligation:
     jobs: dict = field(default_factory=dict)
     compile_assignments: dict = field(default_factory=dict)
     cache_pending: bool = False
+    collective_calibration: _CollectiveCalibration | None = None
+    collective_record: _CollectiveCalibrationRecord | None = None
     ready: bool = False
     planned_candidates: int = 0
     discovery: _Discovery | None = None
     compiles_submitted: bool = False
     payloads: dict = field(default_factory=dict)
+
+    @cached_property
+    def memory_requests(self):
+        return _memory_requests(self.requests or (self.request,))
 
 
 @dataclass
@@ -118,6 +130,7 @@ class _Discovery:
     candidates: tuple
     key: str | None
     cache: object | None
+    cache_checked: bool = False
     lock: object | None = None
     batches: list = field(default_factory=list)
     submitted: bool = False
@@ -343,8 +356,21 @@ def _expand_requests(requests):
 
 def _coalesce_requests(requests):
     """Group declaration-equivalent work while preserving its runtime bindings."""
-    groups, keys, policies = {}, {}, {}
+    groups, keys, policies, ranks_by_plan = {}, {}, {}, {}
     for request in requests:
+        ranks = None if request.collective is None else request.collective.ranks
+        if request.plan in ranks_by_plan and ranks_by_plan[request.plan] != ranks:
+            raise ValueError(
+                "requests for the same Plan must agree on collective ranks"
+            )
+        ranks_by_plan[request.plan] = ranks
+        prepared = request.plan.prepared
+        if prepared is not None and prepared.collective_tuning is not None:
+            if ranks != prepared.collective_tuning.ranks:
+                raise ValueError(
+                    f"retained collective {request.name} cannot use ranks {ranks}; "
+                    f"prepared ranks are {prepared.collective_tuning.ranks}"
+                )
         if (
             request.plan in policies
             and policies[request.plan] != request.finalist_policy
@@ -354,12 +380,23 @@ def _coalesce_requests(requests):
         key = (
             _declaration_key(request.plan),
             tuple(dict.fromkeys(keys[name] for name in request.dependencies)),
-            None if request.collective is None else request.collective.ranks,
+            ranks,
             request.finalist_policy,
         )
         keys[request.name] = key
         groups.setdefault(key, []).append(request)
     return tuple(tuple(group) for group in groups.values())
+
+
+def _memory_requests(requests):
+    """Keep one representative for each fixed memory binding or dynamic plan."""
+    distinct = {}
+    for request in requests:
+        plan = request.plan
+        memory = plan._memory_requirements
+        key = (memory, plan.shared) if type(memory) is FixedMemoryRequirements else plan
+        distinct.setdefault(key, request)
+    return tuple(distinct.values())
 
 
 def _plans_of(request):
@@ -480,7 +517,6 @@ class PreparationSession:
         self._tuning_rank = 0
         self._tuning_ranks = (0,)
         self._tuning_cache_synchronized = False
-        self._collective_family_buckets = {}
         self.session_id = uuid.uuid4().hex
         self.state = "OPEN"
 
@@ -532,23 +568,30 @@ class PreparationSession:
         self._scratch_limit = max_bytes
 
     def _candidate_memory(self, requests, config):
-        requirements, seen, shared = [], set(), False
-        for request in requests:
-            plan = request.plan
-            if plan in seen:
-                continue
-            seen.add(plan)
-            if plan.shared and shared and self._scratch_limit is None:
-                continue
-            with _plan_scope(plan):
-                requirement = plan._memory_requirements(config, self.device)
-            requirements.append(
-                replace(requirement, persistent=())
-                if plan.shared and shared
-                else requirement
-            )
-            shared |= plan.shared
-        requirement = MemoryRequirements.sequential(requirements)
+        if (
+            len(requests) == 1
+            and type(requests[0].plan._memory_requirements) is FixedMemoryRequirements
+        ):
+            requirement = requests[0].plan._memory_requirements.requirements
+        else:
+            requirements, shared = [], False
+            for request in requests:
+                plan = request.plan
+                if plan.shared and shared and self._scratch_limit is None:
+                    continue
+                memory = plan._memory_requirements
+                if type(memory) is FixedMemoryRequirements:
+                    requirement = memory.requirements
+                else:
+                    with _plan_scope(plan):
+                        requirement = memory(config, self.device)
+                requirements.append(
+                    replace(requirement, persistent=())
+                    if plan.shared and shared
+                    else requirement
+                )
+                shared |= plan.shared
+            requirement = MemoryRequirements.sequential(requirements)
         if (
             self._scratch_limit is not None
             and requirement.scratch_nbytes > self._scratch_limit
@@ -828,6 +871,7 @@ class PreparationSession:
         expanded, _ = _expand_requests(tuple(requests))
         requirements = []
         for requests in _coalesce_requests(expanded):
+            requests = _memory_requests(requests)
             plan = requests[0].plan
             configuration = plan.contract.configure(
                 plan.query,
@@ -1563,9 +1607,7 @@ class PreparationJob:
 
     def _selection(self, obligation, config, source, assignment=None):
         if self.session._scratch_limit is not None:
-            self.session._candidate_memory(
-                obligation.requests or (obligation.request,), config
-            )
+            self.session._candidate_memory(obligation.memory_requests, config)
         selection = Selection(
             obligation.request.plan.component_id,
             obligation.configuration.encoded_query,
@@ -1683,7 +1725,7 @@ class PreparationJob:
     def _validate_retained_scratch(self, obligation, prepared):
         if self.session._scratch_limit is None:
             return
-        requests = obligation.requests or (obligation.request,)
+        requests = obligation.memory_requests
         self.session._candidate_memory(requests, prepared.selection.config)
         plan = obligation.request.plan
         for item in prepared.finalists:
@@ -1717,7 +1759,7 @@ class PreparationJob:
             if item.assignment != FrozenMapping(assignment):
                 raise ValueError("finalist assignment differs from its candidate index")
             if self.session._scratch_limit is not None:
-                self.session._candidate_memory(obligation.requests, config)
+                self.session._candidate_memory(obligation.memory_requests, config)
             family = FrozenMapping(
                 {name: assignment[name] for name in policy.family_fields}
             )
@@ -2007,7 +2049,9 @@ class PreparationJob:
                         eligible = []
                         for candidate in obligation.candidates:
                             try:
-                                self.session._candidate_memory(requests, candidate[1])
+                                self.session._candidate_memory(
+                                    obligation.memory_requests, candidate[1]
+                                )
                             except CandidateResourceIneligibleError:
                                 continue
                             eligible.append(candidate)
@@ -2044,7 +2088,13 @@ class PreparationJob:
                         )
                     if obligation.selection is None:
                         obligation.coverage = dict(coverage)
-            for item in requests:
+            if obligation.ready:
+                record = plan.prepared.collective_tuning
+                if record is not None:
+                    obligation.collective_record = record
+                    obligation.key = record.key
+                    obligation.coverage = record.coverage.to_dict()
+            for item in obligation.memory_requests:
                 if (
                     item.plan.prepared is not None
                     and item.plan.selection == obligation.selection
@@ -2058,10 +2108,12 @@ class PreparationJob:
                     if obligation.selection is None
                     else obligation.selection.config
                 )
-                with _plan_scope(item.plan):
-                    requirements.append(
-                        item.plan._memory_requirements(config, self.session.device)
-                    )
+                memory = item.plan._memory_requirements
+                if type(memory) is FixedMemoryRequirements:
+                    requirements.append(memory.requirements)
+                else:
+                    with _plan_scope(item.plan):
+                        requirements.append(memory(config, self.session.device))
             self._planned_requests += 1
             yield "metadata"
         MemoryRequirements.sequential(requirements)
@@ -2123,13 +2175,17 @@ class PreparationJob:
         if wait:
             self._candidates_described = 0
         if state.cache is not None and state.lock is None:
+            admitted = wait or len(self._discovery_locks) < max(
+                1, self.session.compile_workers
+            )
+            if state.cache_checked and not admitted:
+                return
             record = state.cache.load_discovery(state.key)
+            state.cache_checked = True
             if record is None:
                 # Bound open discovery descriptors while compiler work is pending.
                 # Required discovery bypasses admission so the active race can progress.
-                if not wait and len(self._discovery_locks) >= max(
-                    1, self.session.compile_workers
-                ):
+                if not admitted:
                     return
                 lock = state.cache.discovery_lock(state.key)
                 while True:
@@ -3109,7 +3165,9 @@ class PreparationJob:
             if self.session._scratch_limit is not None:
                 payload = plan.contract.config_payload(selected.config)
                 if payload not in validated_scratch:
-                    self.session._candidate_memory(obligation.requests, selected.config)
+                    self.session._candidate_memory(
+                        obligation.memory_requests, selected.config
+                    )
                     validated_scratch.add(payload)
 
         def warmup_selection(prepared):
@@ -3249,6 +3307,8 @@ class PreparationJob:
                         guard.restore()
                         del call, guard
                         yield "gpu"
+            if obligation.collective_record is not None:
+                item_plan.prepared.collective_tuning = obligation.collective_record
             selection = item_plan.selection
             expected = item_plan.prepared.programs | dependencies
             selections[item.name] = (selection, item_plan.contract)
@@ -3485,6 +3545,9 @@ class PreparationJob:
             self._total_rounds = 0
             self._latest_round_us = ()
             if obligation.ready:
+                from ._collective import validate_retained_calibration
+
+                validate_retained_calibration(obligation)
                 selection = obligation.selection
                 programs = plan.prepared.programs
                 obligation.programs[plan.contract.config_payload(selection.config)] = (

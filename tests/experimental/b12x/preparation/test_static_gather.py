@@ -79,6 +79,8 @@ def test_static_tp16_gather_races_native_geometry_and_complete_phase_clusters():
         "dcp_ring",
         "dcp_recursive",
         "dcp_recursive_ready",
+        "dcp_recursive_outer_first",
+        "dcp_recursive_pix_last",
     }
     assert plan.query.default == CollectiveConfig(
         implementation="dcp", threads=256, blocks=16
@@ -111,6 +113,7 @@ def test_dcp8_races_phased_push_recursive_and_ring():
         _preparation._selected_gather_query(query, "selected_ring", (128,)) is not None
     )
     plan = _preparation.plan(query, runtime=runtime)
+    assert "dcp_recursive_outer_first" not in plan.query.alternatives
     assert "dcp_phased_push" in plan.query.alternatives
     assert "dcp_recursive" in plan.query.alternatives
     assert "dcp_ring" in plan.query.alternatives
@@ -133,16 +136,40 @@ def test_environment_geometry_overrides_constrain_both_implementations(pins):
     query, runtime = native_query(pins=pins)
     plan = _preparation.plan(query, runtime=runtime)
     values = configs(plan)
-    expected = {"dcp", "dcp_phased"}
+    expected = {"dcp", "dcp_phased", "dcp_recursive_pix_last"}
     if pins[0] in (0, 128):
-        expected.update(("dcp_ring", "dcp_recursive", "dcp_recursive_ready"))
+        expected.update(
+            (
+                "dcp_ring",
+                "dcp_recursive",
+                "dcp_recursive_ready",
+                "dcp_recursive_outer_first",
+            )
+        )
+    elif pins[0] == 512:
+        expected.add("dcp_ring")
     assert {value.implementation for value in values} == expected
     if pins[0]:
         assert {value.threads for value in values} == {pins[0]}
     if pins[1]:
         assert {value.blocks for value in values} == {pins[1]}
     if pins == (512, 8):
-        assert len(values) == 2
+        assert len(values) == 4
+
+
+@pytest.mark.parametrize("world", [8, 16])
+@pytest.mark.parametrize("pins", [(0, 0), (128, 8), (512, 8)])
+def test_ring_candidates_keep_both_thread_geometries_and_respect_pins(world, pins):
+    query, runtime = native_query(world=world, pins=pins)
+    plan = _preparation.plan(query, runtime=runtime)
+    ring = [value for value in configs(plan) if value.implementation == "dcp_ring"]
+    assert {value.threads for value in ring} == (
+        {128, 512} if pins[0] == 0 else {pins[0]}
+    )
+    assert all(
+        (value.blocks, value.active_blocks, value.submode) == (8, 8, "barrier")
+        for value in ring
+    )
 
 
 @pytest.mark.parametrize("pins", [(512, 16), (128, 4), (64, 8), (96, 8)])
@@ -333,7 +360,7 @@ def test_shape_rank_and_byte_width_participate_in_collective_identity():
     assert signatures[0] == signatures[1]
     assert signatures[0] != signatures[2]
     assert signatures[0] != signatures[3]
-    assert TUNING.candidate_contract_version == 6
+    assert TUNING.candidate_contract_version == 13
 
 
 @pytest.mark.parametrize(
@@ -341,8 +368,10 @@ def test_shape_rank_and_byte_width_participate_in_collective_identity():
     [
         ("dcp_phased", 512, "phased_barrier"),
         ("dcp_ring", 128, "ring"),
+        ("dcp_ring", 512, "ring"),
         ("dcp_recursive", 128, "recursive"),
         ("dcp_recursive_ready", 128, "recursive_ready"),
+        ("dcp_recursive_outer_first", 128, "recursive_outer_first"),
     ],
 )
 def test_selected_compile_and_materialization_use_the_winning_profile(
@@ -351,7 +380,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
     from b12x.comm.pcie import (
         _gather_preparation,
         _runtime_gather_cute,
-        _joint_cluster_cute,
+        _launch_geometry,
     )
 
     compiled, occupancy = [], []
@@ -366,7 +395,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
     )
     monkeypatch.setattr(_gather_preparation, "load_programs", lambda value: value)
     monkeypatch.setattr(
-        _joint_cluster_cute,
+        _launch_geometry,
         "validate_cluster_residency",
         lambda *args: occupancy.append(args),
     )
@@ -401,7 +430,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
     def reject(*args):
         raise CandidateResourceIneligibleError("compiled cluster does not fit")
 
-    monkeypatch.setattr(_joint_cluster_cute, "validate_cluster_residency", reject)
+    monkeypatch.setattr(_launch_geometry, "validate_cluster_residency", reject)
     if implementation == "dcp_phased":
         with pytest.raises(CandidateResourceIneligibleError, match="does not fit"):
             plan._materialize(SimpleNamespace(config=winner), device)
@@ -411,7 +440,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
     "changes",
     [
         dict(threads=64),
-        dict(threads=512),
+        dict(threads=256),
         dict(blocks=16),
         dict(active_blocks=4),
         dict(submode="word_exchange"),

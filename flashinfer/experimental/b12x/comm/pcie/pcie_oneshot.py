@@ -204,9 +204,11 @@ def _eager_storage_shards(
     return base_shards + tagged_incoming + plain_payload_incoming
 
 
-def _payload_ready_supported(*, device, exchange_group, world_size):
+def _payload_ready_capability(
+    *, device, exchange_group, world_size
+) -> tuple[bool, int]:
     if world_size not in SUPPORTED_WORLD_SIZES:
-        return False
+        return False, ONESHOT_REQUIRED_SMS
     capability = _run_collective_preallocation_setup(
         owner="PCIe sentinel capability",
         exchange_group=exchange_group,
@@ -216,10 +218,20 @@ def _payload_ready_supported(*, device, exchange_group, world_size):
         ),
     )
     capabilities = _broadcast_gather_object(capability, exchange_group)
-    return all(
+    supported = all(
         int(major) >= 8 and int(sms) >= ONESHOT_REQUIRED_SMS
         for major, _minor, sms in capabilities
     )
+    if not supported:
+        return False, ONESHOT_REQUIRED_SMS
+    max_blocks = min(64, min(int(sms) for _major, _minor, sms in capabilities))
+    return True, max(ONESHOT_REQUIRED_SMS, max_blocks)
+
+
+def _payload_ready_supported(*, device, exchange_group, world_size):
+    return _payload_ready_capability(
+        device=device, exchange_group=exchange_group, world_size=world_size
+    )[0]
 
 
 def _transport_policy_contract() -> tuple[bool, bool, bool, bool, bool]:
@@ -303,16 +315,37 @@ def _validate_plain_io(inp: torch.Tensor, out: torch.Tensor) -> None:
         )
 
 
-def _prepare_joint_channel(runtime) -> None:
-    if not runtime._sentinel_supported:
+def _validate_plain_addend(
+    inp: torch.Tensor, out: torch.Tensor, addend: torch.Tensor
+) -> None:
+    if addend.device != inp.device:
+        raise ValueError("addend tensor must be on the same device as the input")
+    if addend.shape != inp.shape or addend.dtype != inp.dtype:
+        raise ValueError("addend tensor must match input shape and dtype")
+    if addend.data_ptr() % 16 or not _is_weak_contiguous(addend):
+        raise ValueError(
+            "plain oneshot addend must be 16-byte aligned and weak-contiguous"
+        )
+    if inp.numel() == 0:
         return
-    from ._joint_preparation import prepare_workspace
-
-    try:
-        prepare_workspace(runtime)
-    except BaseException:
-        runtime.close()
-        raise
+    if any(
+        size > 1 and addend_stride != source_stride
+        for size, source_stride, addend_stride in zip(
+            inp.shape, inp.stride(), addend.stride(), strict=True
+        )
+    ):
+        raise ValueError("plain oneshot addend must match input physical traversal")
+    addend_ptr = addend.data_ptr()
+    output_ptr = out.data_ptr()
+    nbytes = inp.numel() * inp.element_size()
+    if (
+        addend_ptr != output_ptr
+        and addend_ptr < output_ptr + nbytes
+        and output_ptr < addend_ptr + nbytes
+    ):
+        raise ValueError(
+            "plain oneshot addend and output must be exact aliases or disjoint"
+        )
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -2379,10 +2412,12 @@ class PCIeOneshotAllReduce:
                 exchange_group=self.exchange_group,
             )
 
-            self._sentinel_supported = _payload_ready_supported(
-                device=self.device,
-                exchange_group=self.exchange_group,
-                world_size=self.world_size,
+            self._sentinel_supported, self._payload_ready_max_blocks = (
+                _payload_ready_capability(
+                    device=self.device,
+                    exchange_group=self.exchange_group,
+                    world_size=self.world_size,
+                )
             )
 
             def prepare() -> tuple[Optional[CudaRTLibrary], object]:
@@ -2454,8 +2489,10 @@ class PCIeOneshotAllReduce:
         ext_module,
         stream_affine: bool,
         sentinel_supported: bool = False,
+        payload_ready_max_blocks: int = ONESHOT_REQUIRED_SMS,
     ) -> None:
         self._sentinel_supported = bool(sentinel_supported)
+        self._payload_ready_max_blocks = int(payload_ready_max_blocks)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.device = device
@@ -2613,7 +2650,6 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
-        joint: bool = False,
     ) -> "PCIeOneshotAllReduce":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -2663,7 +2699,7 @@ class PCIeOneshotAllReduce:
             exchange_group=exchange_group,
         )
 
-        sentinel_supported = _payload_ready_supported(
+        sentinel_supported, payload_ready_max_blocks = _payload_ready_capability(
             device=device_obj, exchange_group=exchange_group, world_size=world_size
         )
 
@@ -2687,7 +2723,6 @@ class PCIeOneshotAllReduce:
                 max_size,
                 rank_data_bytes,
                 transport_policy,
-                bool(joint),
             ),
         )
 
@@ -2720,6 +2755,7 @@ class PCIeOneshotAllReduce:
             ext_module=ext,
             stream_affine=stream_affine,
             sentinel_supported=sentinel_supported,
+            payload_ready_max_blocks=payload_ready_max_blocks,
         )
 
         def abort_native_runtime() -> None:
@@ -2742,8 +2778,6 @@ class PCIeOneshotAllReduce:
             local_cleanup=abort_native_runtime,
             detach_shared_ownership=detach_shared_ownership,
         )
-        if joint:
-            _prepare_joint_channel(runtime)
         return runtime
 
     @classmethod
@@ -2758,7 +2792,6 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
-        joint: bool = False,
     ) -> "PCIeOneshotAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -2770,7 +2803,6 @@ class PCIeOneshotAllReduce:
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
             stream_affine=stream_affine,
-            joint=joint,
         )
 
     @staticmethod
@@ -3253,16 +3285,32 @@ class PCIeOneshotAllReduce:
             raise RuntimeError("oneshot slot variant was not prepared") from exc
 
     def _run_prepared_plain(
-        self, inp: torch.Tensor, out: torch.Tensor, query, launchers
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        query,
+        launchers,
+        *,
+        addend: Optional[torch.Tensor] = None,
     ) -> None:
         launcher, state = self._prepared_launcher(launchers, inp)
         call = query.call
+        has_addend = bool(call.get("has_addend", False))
+        if has_addend:
+            if addend is None:
+                raise ValueError(
+                    "fused addend all-reduce plan requires an addend tensor"
+                )
+            _validate_plain_addend(inp, out, addend)
+        elif addend is not None:
+            raise ValueError("plain all-reduce plan does not accept an addend tensor")
         plan = state.plain_graph_plans.get(self._ext._plain_graph_plan_key(inp))
         if plan is None:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
             )
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
+        kwargs = {"addend_address": addend.data_ptr()} if has_addend else {}
         with torch.cuda.device(inp.device):
             launcher(
                 table_address,
@@ -3278,6 +3326,7 @@ class PCIeOneshotAllReduce:
                 int(state.eager_buffer_bytes or 0) // 16,
                 *plan.remote_push_slot_ptrs,
                 call["blocks"] if state.device_slot_selection else call["eager_blocks"],
+                **kwargs,
             )
 
     def _run_prepared_fused(
@@ -3370,6 +3419,7 @@ class PCIeOneshotAllReduce:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         with _device_guard(self.device):
@@ -3377,6 +3427,7 @@ class PCIeOneshotAllReduce:
                 inp,
                 plan=plan,
                 out=out,
+                addend=addend,
                 peer_input_ptrs=peer_input_ptrs,
             )
 
@@ -3386,6 +3437,7 @@ class PCIeOneshotAllReduce:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         if self._closed:
@@ -3407,7 +3459,10 @@ class PCIeOneshotAllReduce:
         _validate_plain_io(inp, out)
         state = require_prepared(plan, "comm.pcie", self.device)
         state.require_runtime(self)
-        state.run_plain(inp, out)
+        if addend is not None:
+            state.run_plain(inp, out, addend=addend)
+        else:
+            state.run_plain(inp, out)
         return out
 
     def all_reduce_fused_add_rms_norm(
@@ -3728,7 +3783,6 @@ class PCIeOneshotAllReducePool:
         ipc: Optional[CudaRTLibrary] = None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
-        joint: bool = False,
         channel_factory: Optional[
             Callable[[Optional[int]], PCIeOneshotAllReduce]
         ] = None,
@@ -3813,7 +3867,6 @@ class PCIeOneshotAllReducePool:
             self.max_concurrent_channels,
             self._transport_policy,
         ) = normalized
-        self.joint = bool(joint)
         self._sharded_eager_storage = _uses_sharded_eager_storage(
             self.world_size,
             self._transport_policy,
@@ -3845,10 +3898,12 @@ class PCIeOneshotAllReducePool:
                 exchange_group=self.exchange_group,
             )
 
-            self._sentinel_supported = _payload_ready_supported(
-                device=self.device,
-                exchange_group=self.exchange_group,
-                world_size=self.world_size,
+            self._sentinel_supported, self._payload_ready_max_blocks = (
+                _payload_ready_capability(
+                    device=self.device,
+                    exchange_group=self.exchange_group,
+                    world_size=self.world_size,
+                )
             )
             self._eager_storage_shards = _eager_storage_shards(
                 self.world_size,
@@ -3884,7 +3939,6 @@ class PCIeOneshotAllReducePool:
                     self.single_channel,
                     self.max_concurrent_channels,
                     self._transport_policy,
-                    self.joint,
                 ),
             )
             # A genuine single-channel pool has no independent eager/graph
@@ -3906,7 +3960,6 @@ class PCIeOneshotAllReducePool:
         ipc=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
-        joint: bool = False,
     ) -> "PCIeOneshotAllReducePool":
         return cls(
             rank=dist.get_rank(group=exchange_group),
@@ -3920,7 +3973,6 @@ class PCIeOneshotAllReducePool:
             ipc=ipc,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
-            joint=joint,
         )
 
     @classmethod
@@ -3936,7 +3988,6 @@ class PCIeOneshotAllReducePool:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
-        joint: bool = False,
     ) -> "PCIeOneshotAllReducePool":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -3949,7 +4000,6 @@ class PCIeOneshotAllReducePool:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
-            joint=joint,
         )
 
     def _new_channel(self, stream_key: Optional[int]) -> PCIeOneshotAllReduce:
@@ -3989,6 +4039,9 @@ class PCIeOneshotAllReducePool:
             ext_module=self._ext,
             stream_affine=not self.single_channel,
             sentinel_supported=self._sentinel_supported,
+            payload_ready_max_blocks=getattr(
+                self, "_payload_ready_max_blocks", ONESHOT_REQUIRED_SMS
+            ),
         )
 
         def abort_native_runtime() -> None:
@@ -4011,8 +4064,6 @@ class PCIeOneshotAllReducePool:
             local_cleanup=abort_native_runtime,
             detach_shared_ownership=detach_shared_ownership,
         )
-        if self.joint:
-            _prepare_joint_channel(channel)
         channel._bind_stream_key(stream_key)
         self._all_channels.append(channel)
         return channel
@@ -4258,6 +4309,7 @@ class PCIeOneshotAllReducePool:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4267,6 +4319,7 @@ class PCIeOneshotAllReducePool:
                 inp,
                 plan=plan,
                 out=out,
+                addend=addend,
                 peer_input_ptrs=peer_input_ptrs,
                 stream=stream,
                 channel_id=channel_id,
@@ -4278,6 +4331,7 @@ class PCIeOneshotAllReducePool:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4288,10 +4342,18 @@ class PCIeOneshotAllReducePool:
         if stream is not None and self.device.type == "cuda":
             with torch.cuda.stream(stream):
                 return channel.all_reduce(
-                    inp, plan=plan, out=out, peer_input_ptrs=peer_input_ptrs
+                    inp,
+                    plan=plan,
+                    out=out,
+                    addend=addend,
+                    peer_input_ptrs=peer_input_ptrs,
                 )
         return channel.all_reduce(
-            inp, plan=plan, out=out, peer_input_ptrs=peer_input_ptrs
+            inp,
+            plan=plan,
+            out=out,
+            addend=addend,
+            peer_input_ptrs=peer_input_ptrs,
         )
 
     def all_reduce_fused_add_rms_norm(

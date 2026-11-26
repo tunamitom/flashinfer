@@ -198,12 +198,16 @@ def _query(
     routing: RoutingSpec,
     controls: FrozenMapping,
     invocation: FrozenMapping,
+    activation_mode=None,
 ) -> MoeDecodeQuery:
     plan = experts.plan._impl
     quant_modes = tuple(sorted(plan.quant_modes))
     quant_mode = quant_modes[0] if len(quant_modes) == 1 else "multi"
     cutoff = experts.plan.activation.a16_max_tokens
-    if cutoff:
+    if activation_mode is not None:
+        quant_mode = _packed_recipe(experts.plan.source, activation_mode)
+        quant_modes = (quant_mode,)
+    elif cutoff:
         if tokens <= cutoff:
             quant_mode, quant_modes = "w4a16", ("w4a16",)
         else:
@@ -260,6 +264,7 @@ def _query(
         csf_inline_scales=plan.csf_inline_scales,
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
+        prequantized_input=capacity.input_format == "mxfp8",
     )
 
 
@@ -387,6 +392,7 @@ def _lower_caps(
             query.controls.get("w4a16_skip_empty_m_blocks", True)
         ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
+        prequantized_input=query.prequantized_input,
     )
 
 
@@ -680,12 +686,14 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         packed = compile_w4a16_fused_moe(
             **compiler_args,
+            split_projections=caps.decode_config.w4a16_packed_schedule == "split",
             zero_fc2_output=False,
             max_m_blocks=packed_blocks,
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
         )
         packed_mapped = compile_w4a16_fused_moe(
             **compiler_args,
+            split_projections=caps.decode_config.w4a16_packed_schedule == "split",
             zero_fc2_output=True,
             max_m_blocks=packed_blocks,
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
@@ -910,6 +918,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "direct_routing": direct_routing,
         "external_route_plan": external_route_plan,
         "share_input_across_experts": share_input,
+        "prequantized_input": bool(caps.prequantized_input),
         "planned_tile_m": tile_m,
         "mma_warps": plan.decode_config.dynamic_mma_warps,
         "materialized_fc1_cta_budget": plan.decode_config.materialized_fc1_cta_budget,
@@ -1117,6 +1126,7 @@ def _program_carriers(
                 direct_routing=dynamic["direct_routing"],
                 external_route_plan=dynamic["external_route_plan"],
                 share_input_across_experts=dynamic["share_input_across_experts"],
+                prequantized_input=dynamic["prequantized_input"],
                 deterministic_output=plan.deterministic_output,
                 raw_routes=dynamic["raw_routes"],
                 split_fc1_scales=caps.split_fc1_scales,
@@ -1317,6 +1327,8 @@ class _FusedMoeState:
         experts = kwargs.pop("experts", self.experts)
         scale_buffers = kwargs.pop("_scale_buffers", ())
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
+        prequant_a_values = kwargs.pop("prequant_a_values", None)
+        prequant_a_scales = kwargs.pop("prequant_a_scales", None)
         if experts is not self.experts:
             raise ValueError("prepared experts differ from the plan declaration")
         kwargs["a4_prefill"] = self._precision_choice(kwargs.get("a4_prefill"))
@@ -1351,6 +1363,8 @@ class _FusedMoeState:
             compact_launches=self.compact_launches,
             output_layout=self.scratch.caps.output_layout,
             weight_views_cache=weight_views_cache,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
         )
         if (
             self.experts.plan.activation.a4_prefill is not None
@@ -1535,6 +1549,7 @@ def plan(
     invocation: FrozenMapping = FrozenMapping(),
     override: MoeDecodeConfig | None = None,
     scale_expansion=None,
+    activation_mode=None,
 ):
     """Declare prefill capacity and exact planned variants without GPU work."""
     if not isinstance(experts, PreparedExperts):
@@ -1550,8 +1565,18 @@ def plan(
         and type(invocation["a4_prefill"]) is not bool
     ):
         raise TypeError("a4_prefill must be a boolean or None")
+    if activation_mode is not None:
+        if invocation.get("a4_prefill") is True:
+            raise ValueError(
+                "execution activation_mode cannot be combined with a4_prefill=True"
+            )
+        invocation = FrozenMapping({**invocation.to_dict(), "a4_prefill": False})
     controls = _control_snapshot(experts.plan.activation.a4_prefill)
-    cutoff = min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
+    cutoff = (
+        min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
+        if activation_mode is None
+        else 0
+    )
     counts = tuple(
         sorted(
             {
@@ -1601,7 +1626,9 @@ def plan(
 
     def child(tokens):
         expansion = expansions.get(tokens)
-        query = _query(experts, capacity, tokens, routing, controls, invocation)
+        query = _query(
+            experts, capacity, tokens, routing, controls, invocation, activation_mode
+        )
         declaration_invocation = FrozenMapping(
             {
                 **invocation.to_dict(),
@@ -1964,7 +1991,7 @@ def compile_route_topk(query_payload, ordinal):
             HAS_CORRECTION_BIAS=query.has_correction_bias,
             HAS_IMAGE_BIAS=query.has_image_correction_bias,
             HAS_VALID_TOKENS=query.has_valid_tokens,
-            num_warps=4 if block_e <= 256 else 8,
+            num_warps=4 if block_e <= 512 else 8,
             grid=(query.num_tokens,),
         )
 

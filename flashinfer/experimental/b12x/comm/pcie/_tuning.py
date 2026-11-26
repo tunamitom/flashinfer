@@ -10,6 +10,19 @@ from dataclasses import dataclass, replace
 from b12x.preparation import BackendConfig, FrozenMapping, make_fixed_contract
 
 
+PAIRWISE_THREADS = 128
+PAIRWISE_BLOCKS = 8
+
+
+def pairwise_device(device):
+    return (
+        device is not None
+        and device.vendor == "nvidia"
+        and device.compute_capability == (12, 0)
+        and device.sm_count >= 64
+    )
+
+
 # Native execution surfaces after the all-reduce manager's plan-time routing.
 # Values are supported worlds, never a set of transports to race.
 SURFACES = {
@@ -25,6 +38,7 @@ SURFACES = {
     "TwoShotReduceScatter.reduce_scatter_fp8": (2, 4, 8),
     "TwoShotReduceScatter.all_gather_fp8": (2, 4, 8),
     "DcpAllToAll.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAll.all_gather_varlen": (2, 4),
     "DcpAllToAll.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 16),
@@ -75,6 +89,13 @@ def _validate_query(query: PcieQuery, device) -> None:
     if query.surface == "PCIeIslandRSAllReduce.all_reduce":
         from ._island_rs_cute import MAX_BLOCKS
 
+        push = query.call.get("local_push", False)
+        scattered = query.call.get("cross_island_rsag", False)
+        dma = query.call.get("cross_island_dma", False)
+        if any(type(value) is not bool for value in (push, scattered, dma)):
+            raise TypeError("island protocol choices must be booleans")
+        if dma and not (push and scattered):
+            raise ValueError("cross-island DMA requires local push and scatter/gather")
         blocks, active = query.call["blocks"], query.call["active_blocks"]
         if (
             type(blocks) is not int
@@ -82,35 +103,60 @@ def _validate_query(query: PcieQuery, device) -> None:
             or not 1 <= active <= blocks <= MAX_BLOCKS
         ):
             raise ValueError("island participation must fit the fixed physical grid")
-    if "joint_cluster_size" in query.call:
-        from ._joint_profile import profile_index, validate_cluster_geometry
-
-        call = query.call
+    if query.surface.endswith(".all_gather_varlen"):
+        capacity, bank = query.call["capacity"], query.call["bank_bytes"]
+        limit = (
+            query.setup["exchange_offset"]
+            if query.setup["exchange_chunks"]
+            else query.setup["slot_bytes"]
+        )
         if (
-            not query.surface.endswith(".all_reduce")
-            or call.get("transport") not in ("joint_latency", "joint_bandwidth")
-            or call.get("dtype") != "bfloat16"
-            or not call.get("stage_input")
+            type(capacity) is not int
+            or capacity <= 0
+            or capacity % 16
+            or type(bank) is not int
+            or bank <= 0
+            or bank % (8 * 128 * 16)
+            or bank > limit
         ):
             raise ValueError(
-                "joint cluster geometry requires a staged joint BF16 all-reduce"
+                "variable gather requires aligned rows and a complete CTA bank within staging"
             )
-        validate_cluster_geometry(
-            call["blocks"], call["threads"], call["joint_cluster_size"], device
-        )
-        if call["blocks"] > query.setup.get("joint_max_blocks", 0):
-            raise ValueError("joint cluster grid exceeds the prepared channel capacity")
-        profile_index(
-            call["transport"],
-            call["blocks"],
-            call["submode"],
-            call["active_blocks"],
-            cluster_size=call["joint_cluster_size"],
-        )
+    if (
+        query.surface.startswith("PCIeTwoShotBF16.")
+        and query.call.get("payload_schedule", "direct") == "pairwise"
+    ):
+        if (
+            query.world_size != 4
+            or query.call["threads"] != PAIRWISE_THREADS
+            or query.call["block_limit"] != PAIRWISE_BLOCKS
+            or query.call["transport"] != "push"
+        ):
+            raise ValueError(
+                "pairwise two-shot requires TP4 push with eight 128-thread CTAs"
+            )
+    if query.surface.endswith(".lse_reduce_scatter"):
+        transport = query.call.get("payload_schedule", "direct")
+        if transport not in ("direct", "pairwise") or (
+            transport == "pairwise"
+            and (
+                query.world_size != 4
+                or query.call["threads"] != PAIRWISE_THREADS
+                or query.call["block_limit"] != PAIRWISE_BLOCKS
+            )
+        ):
+            raise ValueError("pairwise LSE requires DCP4 with eight 128-thread CTAs")
     if query.surface.endswith(".all_gather_heads"):
         transport = query.call.get("gather_transport", "barrier")
         from ._gather_preparation import GATHER_MODES, validate_query as validate_gather
 
+        has_gate = query.call.get("has_gate", False)
+        if type(has_gate) is not bool:
+            raise ValueError("all_gather_heads has_gate must be a bool")
+        if has_gate and transport not in ("barrier", "word_exchange"):
+            raise ValueError(
+                "gated all_gather_heads requires barrier or word_exchange transport"
+            )
         if transport in GATHER_MODES:
             validate_gather(query)
         elif transport not in ("barrier", "word_exchange"):
@@ -154,6 +200,17 @@ def _validate_query(query: PcieQuery, device) -> None:
         ):
             raise ValueError("batched paired loads require disjoint multi-CTA rows")
     if query.surface.endswith(".all_gather_pair_kimi_topk"):
+        if "rows" in query.call and (
+            type(query.call["rows"]) is not int
+            or not 2 <= query.call["rows"] <= 64
+            or query.world_size != 16
+            or query.setup.get("max_batch_size", 0) < query.call["rows"]
+            or query.setup.get("query_head_dim") != 672
+            or query.call.get("route_transport") not in ("separate", "row")
+        ):
+            raise ValueError(
+                "multi-row Kimi expert selection requires a sixteen-rank 672-byte channel"
+            )
         for field in ("row_blocks", "load_batch"):
             value = query.call.get(field, 1)
             if type(value) is not int or value != 1:

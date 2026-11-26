@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from b12x.preparation import (
+    FixedMemoryRequirements,
     FrozenMapping,
     MemoryRequirements,
     PersistentMemory,
@@ -250,28 +251,7 @@ def _owned_resident_layout(runtime, native) -> tuple[int, int, int]:
     signal_nbytes = _align_up(int(runtime._ext.meta_size()), IPC_SLAB_ALIGNMENT)
     eager_nbytes = _align_up(int(eager_bytes) * shards, IPC_SLAB_ALIGNMENT)
     slab_nbytes = signal_nbytes + 2 * eager_nbytes
-    joint = getattr(runtime, "_joint_workspace", None)
-    joint_buffer = None if joint is None else joint.shared
-    native_count = sum(buffer is not joint_buffer for buffer in runtime._owned_buffers)
-    return rank_data_nbytes, slab_nbytes, native_count
-
-
-def _joint_max_blocks(runtime):
-    if getattr(runtime, "_joint_workspace", None) is None:
-        return 0
-    return min(
-        64, torch.cuda.get_device_properties(runtime.device).multi_processor_count
-    )
-
-
-def _joint_workspace_nbytes(runtime):
-    workspace = getattr(runtime, "_joint_workspace", None)
-    if workspace is None:
-        return 0
-    return int(workspace.shared.nbytes) + sum(
-        table.numel() * table.element_size()
-        for table in (workspace.peer_table, workspace.signal_table)
-    )
+    return rank_data_nbytes, slab_nbytes, len(runtime._owned_buffers)
 
 
 def _plain_launcher_metadata(backend, native, inp):
@@ -311,6 +291,7 @@ def query_from_metadata(
     zero_centered: bool = False,
     reduction_dtype: torch.dtype | None = None,
     input_addend: bool = False,
+    has_addend: bool = False,
     group_size: int = 0,
     group_id_limit: int = 0,
     group_ids_dtype: str = "int32",
@@ -343,7 +324,14 @@ def query_from_metadata(
     stage_input = native.eager_tables is not None
     variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
     if surface in _PLAIN_SURFACES:
+        if has_addend:
+            if not stage_input or dtype != torch.bfloat16:
+                raise ValueError(
+                    "fused input addend requires staged BF16 plain oneshot storage"
+                )
         launcher = _plain_launcher_metadata(backend, native, tensor)
+        if has_addend:
+            launcher["has_addend"] = True
         registered = not launcher["stage_input"]
     else:
         if (input_addend or group_size) and not stage_input:
@@ -411,11 +399,9 @@ def query_from_metadata(
         "rank_data_nbytes": rank_data_nbytes,
         "owned_slab_nbytes": slab_nbytes,
         "owned_slab_count": owned_slab_count,
-        "joint_workspace_nbytes": _joint_workspace_nbytes(runtime),
         "eager_buffer_bytes": None
         if native.eager_buffer_bytes is None
         else int(native.eager_buffer_bytes),
-        "joint_max_blocks": _joint_max_blocks(runtime),
         "eager_storage_shards": _eager_storage_shards(
             int(runtime.world_size),
             tuple(bool(value) for value in native.transport_policy),
@@ -424,6 +410,9 @@ def query_from_metadata(
         "registered": registered,
         "variants": variants,
     }
+    payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
+    if payload_ready_max_blocks > 36:
+        setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -470,7 +459,14 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     stage_input = native.eager_tables is not None
     variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
     if surface in _PLAIN_SURFACES:
+        has_addend = bool(values.get("has_addend", False))
+        if has_addend and (not stage_input or inp.dtype != torch.bfloat16):
+            raise ValueError(
+                "fused input addend requires staged BF16 plain oneshot storage"
+            )
         launcher = _plain_launcher_metadata(backend, native, inp)
+        if has_addend:
+            launcher["has_addend"] = True
     else:
         input_addend = _check_input_addend(inp, values.get("input_addend"))
         if (input_addend or group_size) and not stage_input:
@@ -528,11 +524,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         "rank_data_nbytes": rank_data_nbytes,
         "owned_slab_nbytes": slab_nbytes,
         "owned_slab_count": owned_slab_count,
-        "joint_workspace_nbytes": _joint_workspace_nbytes(runtime),
         "eager_buffer_bytes": None
         if native.eager_buffer_bytes is None
         else int(native.eager_buffer_bytes),
-        "joint_max_blocks": _joint_max_blocks(runtime),
         "eager_storage_shards": _eager_storage_shards(
             int(runtime.world_size),
             tuple(bool(value) for value in native.transport_policy),
@@ -541,6 +535,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         "registered": not stage_input,
         "variants": variants,
     }
+    payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
+    if payload_ready_max_blocks > 36:
+        setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -580,6 +577,7 @@ def compile_oneshot_surface(query_payload, ordinal):
                     call["transport"] if variant[0] else call["eager_transport"],
                     call["threads"] if variant[0] else call["eager_threads"],
                     call["device_index"],
+                    has_addend=bool(call.get("has_addend", False)),
                 )
                 for variant in variants
             }
@@ -675,9 +673,13 @@ class _OneshotExecutionState:
                 return
             raise RuntimeError("oneshot plan was not bound during preparation")
 
-    def run_plain(self, inp, out):
+    def run_plain(self, inp, out, addend=None):
         _validate_plain_io(inp, out)
         self._require_bound_input(inp)
+        if addend is not None:
+            return self.runtime._run_prepared_plain(
+                inp, out, self.query, self.launchers, addend=addend
+            )
         return self.runtime._run_prepared_plain(inp, out, self.query, self.launchers)
 
     def run_fused(
@@ -859,11 +861,6 @@ def plan(
     if invocation:
         raise ValueError("oneshot invocation semantics belong in PcieQuery")
 
-    if query.call.get("transport") in ("joint_latency", "joint_bandwidth"):
-        from ._joint_preparation import plan as joint_plan
-
-        return joint_plan(query, runtime=runtime, override=override)
-
     def materialize(selection, device):
         launchers = load_programs(
             compile_oneshot_surface(TUNING.encode_query(query), device.ordinal)
@@ -874,11 +871,7 @@ def plan(
     rank_data_nbytes, slab_nbytes, owned_slab_count = _owned_resident_layout(
         runtime, native
     )
-    resident = (
-        rank_data_nbytes
-        + slab_nbytes * owned_slab_count
-        + _joint_workspace_nbytes(runtime)
-    )
+    resident = rank_data_nbytes + slab_nbytes * owned_slab_count
 
     return Plan(
         contract=TUNING,
@@ -892,14 +885,16 @@ def plan(
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),
-        _memory_requirements=lambda config, device: MemoryRequirements(
-            persistent=(
-                PersistentMemory(
-                    ("pcie-oneshot-runtime", id(runtime)),
-                    resident,
-                    resident,
+        _memory_requirements=FixedMemoryRequirements(
+            MemoryRequirements(
+                persistent=(
+                    PersistentMemory(
+                        ("pcie-oneshot-runtime", id(runtime)),
+                        resident,
+                        resident,
+                    ),
                 ),
-            ),
+            )
         ),
         _materialize=materialize,
         _device=runtime.device,

@@ -14,6 +14,7 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
+from ._tuning import PAIRWISE_BLOCKS
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import (
     _ABANDONED_PCIE_RUNTIME_QUARANTINE,
@@ -78,6 +79,48 @@ def _is_supported_bhd_layout(tensor: torch.Tensor) -> bool:
     return packed_token_major or capacity_strided_head_major
 
 
+def _check_four_row_route(runtime, down, router, bias, latent, logits, weights, ids):
+    """Check the seven live operands of the prepared multi-row expert route."""
+    rows = int(down.shape[0]) if down is not None and down.ndim == 2 else 0
+    if (
+        runtime.world_size != 16
+        or not 2 <= rows <= 64
+        or runtime.max_batch_size < rows
+        or runtime.query_head_dim != 672
+    ):
+        raise ValueError(
+            "multi-row Kimi expert selection requires a sixteen-rank 672-byte channel (2..64 rows)"
+        )
+    expected = (
+        ("down", down, (rows, 224), torch.bfloat16),
+        ("router", router, (rows, 56), torch.float32),
+        ("bias", bias, (896,), torch.float32),
+        ("latent", latent, (rows, 3584), torch.bfloat16),
+        ("logits", logits, (rows, 896), torch.float32),
+        ("weights", weights, (rows, 16), torch.float32),
+        ("ids", ids, (rows, 16), torch.int32),
+    )
+    previous = []
+    for i, (name, value, shape, dtype) in enumerate(expected):
+        if (
+            value is None
+            or value.shape != shape
+            or value.dtype != dtype
+            or value.device != runtime.device
+            or not value.is_contiguous()
+            or value.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"four-row Kimi {name} must be contiguous aligned {dtype} {shape} on {runtime.device}"
+            )
+        start, end = value.data_ptr(), value.data_ptr() + value.nbytes
+        if i >= 3 and any(start < stop and other < end for other, stop in previous):
+            raise ValueError(
+                "four-row Kimi outputs must be disjoint from each other and their input tensors"
+            )
+        previous.append((start, end))
+
+
 def kimi_topk16(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -96,8 +139,8 @@ def kimi_topk16(
     if router_logits.ndim != 2:
         raise ValueError("router_logits must be a contiguous rank-2 tensor")
     rows = int(router_logits.shape[0])
-    if rows < 1 or rows > 8:
-        raise ValueError(f"Kimi top-16 rows {rows} must be between 1 and 8")
+    if rows < 1 or rows > 32:
+        raise ValueError(f"Kimi top-16 rows {rows} must be between 1 and 32")
     device = router_logits.device
     if device.type != "cuda":
         raise ValueError("Kimi top-16 requires CUDA tensors")
@@ -763,6 +806,9 @@ class PCIeDCPA2A:
                 "staging slot pointers must have one shared positive stride"
             )
         self._slot_bytes = next(iter(slot_deltas))
+        # A borrowed address does not establish the writable extent or initial
+        # contents of the signal region. The allocating factory supplies both.
+        self._signal_bytes = 0
         # Raw borrowed layouts expose only their existing DCP regions. The
         # allocating factory enables word exchange after reserving zeroed state.
         self._exchange_chunks = 0
@@ -936,6 +982,7 @@ class PCIeDCPA2A:
             ext_module=ext_module,
             stream_affine=stream_affine,
         )
+        runtime._signal_bytes = layout.signal_bytes
         runtime._exchange_chunks = layout.exchange_chunks
         runtime._exchange_offset = layout.exchange_offset
         runtime._exchange_counter_offset = layout.exchange_counter_offset
@@ -984,6 +1031,32 @@ class PCIeDCPA2A:
             ext_module=ext_module,
             stream_affine=stream_affine,
         )
+
+    def all_gather_varlen(self, source, counts, *, out, plan):
+        """Gather in-place byte prefixes on DCP2/4 through a prepared ring.
+
+        Counts are identical on every rank, int64, in [0, row capacity], and
+        multiples of 16. Invalid device counts trap before communication.
+        Suffixes are untouched. ``out`` is required; this entry uses the current
+        stream. Calls on this owner must be serialized.
+        """
+        from ._gather_preparation import VarlenGatherState, validate_varlen_buffers
+
+        with _device_guard(self.device):
+            if self._closed:
+                raise RuntimeError("PCIe DCP A2A channel is closed")
+            state = self._prepared_state(plan)
+            if not isinstance(state, VarlenGatherState):
+                raise ValueError("variable gather plan belongs to another channel")
+            validate_varlen_buffers(self, out, counts)
+            if (
+                source.data_ptr() != out[self.rank].data_ptr()
+                or source.nbytes != out.shape[1]
+            ):
+                raise ValueError(
+                    "variable gather source must be its in-place output row"
+                )
+            return state.run(out=out, counts=counts)
 
     def _bind_stream_key(self, stream_key: Optional[int]) -> None:
         if not self._stream_affine or stream_key is None:
@@ -1223,6 +1296,8 @@ class PCIeDCPA2A:
             raise ValueError("DCP threads differ from the prepared launcher")
         rows = int(partial_output.shape[0]) * self.heads_per_rank
         blocks = max(1, min(block_limit, (rows + threads // 32 - 1) // (threads // 32)))
+        if state.query.call.get("payload_schedule") == "pairwise":
+            blocks = PAIRWISE_BLOCKS
         capturing = _is_current_stream_capturing(self.device)
         if capturing and not self._device_slot_selection:
             self._graph_base_slot = self._next_slot & 1
@@ -1336,8 +1411,15 @@ class PCIeDCPA2A:
         plan: Plan,
         threads: int | None = None,
         block_limit: int | None = None,
+        gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Gather rank-local heads into a rank-major head dimension."""
+        """Gather rank-local heads into a rank-major head dimension.
+
+        When a prepared gated plan is used with ``gate``, every participating
+        rank must pass a gate with the same zero/nonzero truth value because
+        each CTA skips the collective protocol directly on GPU without an extra
+        barrier.
+        """
         with _device_guard(self.device):
             return self._all_gather_heads_on_device(
                 local_input,
@@ -1345,6 +1427,7 @@ class PCIeDCPA2A:
                 state=self._prepared_state(plan),
                 threads=threads,
                 block_limit=block_limit,
+                gate=gate,
             )
 
     def _all_gather_heads_on_device(
@@ -1355,6 +1438,7 @@ class PCIeDCPA2A:
         state,
         threads: int,
         block_limit: int,
+        gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self._check_stream()
         if self._closed:
@@ -1377,7 +1461,15 @@ class PCIeDCPA2A:
             )
         if not local_input.is_contiguous():
             raise ValueError("input must be contiguous")
+        from ._gather_preparation import SelectedGatherState
+
         expected_out = (batch, self.total_heads, self.query_head_dim)
+        has_gate = bool(state.query.call.get("has_gate", False))
+        if has_gate and out is None:
+            raise ValueError(
+                "gated all_gather_heads requires caller-provided out "
+                "(a zero gate leaves out unchanged)"
+            )
         if out is None:
             out = torch.empty(
                 expected_out,
@@ -1403,12 +1495,41 @@ class PCIeDCPA2A:
         )
         if threads != state.query.call["threads"]:
             raise ValueError("DCP threads differ from the prepared launcher")
-        from ._gather_preparation import SelectedGatherState
-
         if isinstance(state, SelectedGatherState):
+            if gate is not None:
+                raise ValueError(
+                    "gate is only supported for static barrier/word_exchange gathers"
+                )
             if block_limit != state.query.call["block_limit"]:
                 raise ValueError("DCP grid differs from the prepared gather")
             return state.run_selected(local_input, out)
+        if has_gate:
+            if (
+                gate is None
+                or gate.device != self.device
+                or gate.dtype not in (torch.int32, torch.uint32)
+                or gate.numel() < 1
+                or not gate.is_contiguous()
+                or gate.data_ptr() % 4
+            ):
+                raise ValueError(
+                    "gated all_gather_heads requires a contiguous aligned int32 CUDA gate"
+                )
+            gate_bytes = gate.numel() * gate.element_size()
+            if (
+                gate.data_ptr() < out.data_ptr() + out.nbytes
+                and out.data_ptr() < gate.data_ptr() + gate_bytes
+            ):
+                raise ValueError(
+                    "gated all_gather_heads requires gate storage disjoint from output"
+                )
+            gate_ptr = gate.data_ptr()
+        else:
+            if gate is not None:
+                raise ValueError(
+                    "ungated all_gather_heads plan does not accept a gate tensor"
+                )
+            gate_ptr = None
         if state.query.call.get("gather_transport") == "word_exchange":
             if str(local_input.dtype) != state.query.call["dtype"]:
                 raise ValueError(
@@ -1432,6 +1553,7 @@ class PCIeDCPA2A:
                     raise ValueError(
                         "word exchange plan does not match its owned state"
                     )
+            gate_kwargs = {"gate_address": gate_ptr} if gate_ptr is not None else {}
             state.launcher(False)(
                 local_input.data_ptr(),
                 out.data_ptr(),
@@ -1440,6 +1562,7 @@ class PCIeDCPA2A:
                 self._exchange_offset,
                 self._exchange_counter_offset,
                 int(batch),
+                **gate_kwargs,
             )
             return out
         rows = int(batch) * self.total_heads
@@ -1457,6 +1580,7 @@ class PCIeDCPA2A:
                 self.rank,
                 threads,
                 True,
+                has_gate=has_gate,
             ):
                 raise RuntimeError(
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "
@@ -1478,6 +1602,7 @@ class PCIeDCPA2A:
             blocks=blocks,
             device_slot_selection=self._device_slot_selection,
             launcher=state.launcher(self._device_slot_selection),
+            gate_ptr=gate_ptr,
         )
         return out
 
@@ -1491,9 +1616,11 @@ class PCIeDCPA2A:
         blocks: int,
         device_slot_selection: bool,
         launcher,
+        gate_ptr: int | None = None,
     ) -> None:
         from ._dcp_a2a_cute import all_gather_heads
 
+        gate_kwargs = {"gate_ptr": gate_ptr} if gate_ptr is not None else {}
         with torch.cuda.device(self.device):
             all_gather_heads(
                 world_size=self.world_size,
@@ -1511,6 +1638,7 @@ class PCIeDCPA2A:
                 slot_delta_bytes=(self._slot_bytes if slot == 0 else -self._slot_bytes),
                 blocks=blocks,
                 launcher=launcher,
+                **gate_kwargs,
             )
 
     def all_gather_pair(
@@ -1696,6 +1824,7 @@ class PCIeDCPA2A:
         topk_ids: Optional[torch.Tensor] = None,
         *,
         plan: Plan,
+        out_logits: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with _device_guard(self.device):
             return self._all_gather_pair_kimi_topk_on_device(
@@ -1706,6 +1835,7 @@ class PCIeDCPA2A:
                 topk_weights,
                 topk_ids,
                 state=self._prepared_state(plan),
+                out_logits=out_logits,
             )
 
     def _all_gather_pair_kimi_topk_on_device(
@@ -1718,10 +1848,52 @@ class PCIeDCPA2A:
         topk_ids,
         *,
         state,
+        out_logits=None,
     ):
         self._check_stream()
         if self._closed:
             raise RuntimeError("PCIeDCPA2A is closed")
+        if state.query.call.get("rows", 1) > 1:
+            _check_four_row_route(
+                self,
+                local_down,
+                local_router,
+                correction_bias,
+                out_down,
+                out_logits,
+                topk_weights,
+                topk_ids,
+            )
+            if (
+                _is_current_stream_capturing(self.device)
+                and not self._device_slot_selection
+            ):
+                self._graph_base_slot = self._next_slot & 1
+                self._device_slot_selection = True
+            slot = (
+                self._graph_base_slot
+                if self._device_slot_selection
+                else self._next_slot
+            )
+            if not self._device_slot_selection:
+                self._next_slot ^= 1
+            state.launcher(self._device_slot_selection)(
+                local_down.data_ptr(),
+                local_router.data_ptr(),
+                correction_bias.data_ptr(),
+                out_down.data_ptr(),
+                out_logits.data_ptr(),
+                topk_weights.data_ptr(),
+                topk_ids.data_ptr(),
+                self._staging_ptrs[slot],
+                self._signal_ptrs,
+                (self._slot_bytes if slot == 0 else -self._slot_bytes) // 256,
+            )
+            return out_down, topk_weights, topk_ids
+        if out_logits is not None:
+            raise ValueError(
+                "only a four-row Kimi route returns the full gathered logits"
+            )
         down_width, router_width = 3584 // self.world_size, 896 // self.world_size
         expected = (
             (local_down, (1, down_width), torch.bfloat16, "local_down"),
@@ -2478,11 +2650,13 @@ class PCIeDCPA2APool:
         plan: Plan,
         threads=None,
         block_limit=None,
+        gate=None,
         stream=None,
         channel_id=None,
     ):
         channel = self.for_stream(stream, channel_id=channel_id)
         channel._prepared_state(plan)
+        gate_kwargs = {"gate": gate} if gate is not None else {}
         with _device_guard(self.device):
             if stream is not None and self.device.type == "cuda":
                 with torch.cuda.stream(stream):
@@ -2492,9 +2666,15 @@ class PCIeDCPA2APool:
                         plan=plan,
                         threads=threads,
                         block_limit=block_limit,
+                        **gate_kwargs,
                     )
             return channel.all_gather_heads(
-                local_input, out, plan=plan, threads=threads, block_limit=block_limit
+                local_input,
+                out,
+                plan=plan,
+                threads=threads,
+                block_limit=block_limit,
+                **gate_kwargs,
             )
 
     def all_gather_pair(
@@ -2541,6 +2721,7 @@ class PCIeDCPA2APool:
         topk_ids=None,
         *,
         plan: Plan,
+        out_logits=None,
         stream=None,
         channel_id=None,
     ):
@@ -2557,6 +2738,7 @@ class PCIeDCPA2APool:
                         topk_weights,
                         topk_ids,
                         plan=plan,
+                        out_logits=out_logits,
                     )
             return channel.all_gather_pair_kimi_topk(
                 local_down,
@@ -2566,6 +2748,7 @@ class PCIeDCPA2APool:
                 topk_weights,
                 topk_ids,
                 plan=plan,
+                out_logits=out_logits,
             )
 
     def kimi_topk16(

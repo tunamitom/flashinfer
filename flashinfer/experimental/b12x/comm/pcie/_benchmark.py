@@ -45,6 +45,7 @@ def _assert_output(actual, expected, *, rtol=0, atol=0):
 
 def _reduction_reference(query, shape, dtype, device, fused):
     call = query.call
+    has_addend = bool(call.get("has_addend", False)) and not fused
     semantics = (
         (
             tuple(query.setup["logical_shape"]),
@@ -63,6 +64,8 @@ def _reduction_reference(query, shape, dtype, device, fused):
             ),
         )
         if fused
+        else (("has_addend", True),)
+        if has_addend
         else ()
     )
     key = ("reduction", query.world_size, query.rank, shape, dtype, device, semantics)
@@ -87,6 +90,8 @@ def _reduction_reference(query, shape, dtype, device, fused):
                 values = values.to(dtype).float()
             if call["input_addend"]:
                 values = (values + 0.125).to(dtype).float()
+        elif has_addend:
+            values = (values + 0.125).to(dtype).float()
         expected = values.sum(dim=0)
         if not fused:
             expected_outputs.append(expected.to(device=device, dtype=dtype))
@@ -186,6 +191,15 @@ def _reduction_repetitions(shape):
     return max(1, (100 + rows - 1) // rows)
 
 
+def _empty_island_operand(shape, dtype, device, alignment):
+    if alignment == 256:
+        return torch.empty(shape, dtype=dtype, device=device)
+    # An alignment-sized offset gives the declared sub-256-byte pointer class.
+    offset = alignment // dtype.itemsize
+    storage = torch.empty(prod(shape) + offset, dtype=dtype, device=device)
+    return storage[offset:].view(shape)
+
+
 class _ReductionInputs:
     def __init__(self, state, *, inplace):
         self.state, self.step = state, 0
@@ -210,9 +224,27 @@ class _ReductionInputs:
         ]
         device = state.runtime.device
         self.reference = _reduction_reference(query, shape, dtype, device, self.fused)
-        self.source = torch.empty(shape, dtype=dtype, device=device)
-        self.out = self.source if inplace else torch.empty_like(self.source)
+        if self.owner:
+            self.source = _empty_island_operand(
+                shape, dtype, device, call["inp"]["alignment"]
+            )
+            if inplace:
+                self.out = self.source
+            elif call["output"] is None or call["output"]["alignment"] == 256:
+                self.out = torch.empty_like(self.source)
+            else:
+                self.out = _empty_island_operand(
+                    shape, dtype, device, call["output"]["alignment"]
+                )
+        else:
+            self.source = torch.empty(shape, dtype=dtype, device=device)
+            self.out = self.source if inplace else torch.empty_like(self.source)
         self.owner_call = None
+        self.plain_addend = (
+            torch.full(shape, 0.125, dtype=dtype, device=device)
+            if call.get("has_addend", False) and not self.owner and not self.fused
+            else None
+        )
         if self.owner:
             from ._owner_preparation import prepared_call
 
@@ -269,15 +301,22 @@ class _ReductionInputs:
         if self.owner:
             return self.owner_call.run()
         if self.twoshot:
+            addend_kwargs = (
+                {"addend": self.plain_addend} if self.plain_addend is not None else {}
+            )
             return state.run(
                 self.source,
                 None,
                 self.out,
                 threads=call["threads"],
                 block_limit=call["block_limit"],
+                **addend_kwargs,
             )
         if not self.fused:
-            state.run_plain(self.source, self.out)
+            if self.plain_addend is None:
+                state.run_plain(self.source, self.out)
+            else:
+                state.run_plain(self.source, self.out, self.plain_addend)
             return self.out
         state.run_fused(
             self.source,
@@ -321,6 +360,8 @@ class _ReductionInputs:
 
 def benchmark_call(state, *, inplace=False):
     dcp = state.query.surface.startswith(("DcpAllToAll.", "DcpAllToAllPool."))
+    if state.query.surface.endswith(".all_gather_pair_kimi_topk"):
+        return _route_benchmark_call(state)
     inputs = _DcpInputs(state) if dcp else _ReductionInputs(state, inplace=inplace)
     if not dcp and not inputs.twoshot and not inputs.owner:
         try:
@@ -363,6 +404,11 @@ class _DcpInputs:
             device=runtime.device,
         )
         self.lse = None
+        self.gate = (
+            torch.ones((1,), dtype=torch.int32, device=runtime.device)
+            if not self.lse_reduce and call.get("has_gate", False)
+            else None
+        )
         if self.lse_reduce:
             self.lse = torch.empty_strided(
                 tuple(call["lse_shape"]),
@@ -389,6 +435,8 @@ class _DcpInputs:
                 out=self.out,
                 is_lse_base_on_e=self.state.query.call["natural_log"],
             )
+        if self.gate is not None:
+            return self.state.run(local_input=self.source, out=self.out, gate=self.gate)
         return self.state.run(local_input=self.source, out=self.out)
 
     def validate(self):
@@ -410,3 +458,79 @@ class _DcpInputs:
     def close(self):
         self.producers = ()
         self.reference = None
+
+
+def _route_benchmark_call(state):
+    """Validate whole multi-row rank-major outputs and Kimi's lower-ID tie rule."""
+    device, rank = state.runtime.device, state.query.rank
+    rows = int(state.query.call.get("rows", 4))
+    cases = []
+    features = torch.arange(rows * 896, dtype=torch.long).reshape(rows, 896)
+    latent_bytes = torch.arange(rows * 3584, dtype=torch.int32).reshape(rows, 3584)
+    for seed in (0, 1, 2):
+        # These logits give exactly representable sigmoid scores on CPU and GPU.
+        # Permute score groups across experts so a wrong rank order remains visible.
+        labels = (features * (2 * seed + 3) + seed) % 7
+        lookup = torch.tensor(
+            [0.0, float("inf"), float("-inf"), -0.0, float("nan"), 0.0, float("inf")]
+        )
+        logits = lookup[labels]
+        raw = torch.where(
+            torch.isposinf(logits), 1.0, torch.where(logits == 0, 0.5, 0.0)
+        )
+        bias = (((torch.arange(896) * (3 * seed + 1)) % 11) - 4).float() * 0.125
+        ids = torch.argsort(raw + bias, descending=True, stable=True)[:, :16]
+        top = torch.gather(raw, 1, ids)
+        denominator = top.sum(1, keepdim=True)
+        weights = top * torch.where(denominator > 0, 1.0 / denominator, 1.0)
+        latent = (latent_bytes * 97 + seed * 117).to(torch.int16).view(torch.bfloat16)
+        cases.append(
+            tuple(
+                v.to(device)
+                for v in (
+                    latent[:, rank * 224 : (rank + 1) * 224].contiguous(),
+                    logits[:, rank * 56 : (rank + 1) * 56].contiguous(),
+                    bias,
+                    latent,
+                    logits,
+                    weights,
+                    ids.to(torch.int32),
+                )
+            )
+        )
+    down, router, bias, latent, logits, weights, ids = tuple(
+        torch.empty_like(v) for v in cases[0]
+    )
+    active = 0
+
+    def produce(i):
+        nonlocal active
+        active = i
+        for target, source in zip((down, router, bias), cases[i][:3]):
+            target.copy_(source)
+
+    def validate():
+        values = (down, router, bias, latent, logits, weights, ids)
+        for value, expected in zip(values, cases[active]):
+            _assert_output(value.view(torch.uint8), expected.view(torch.uint8))
+
+    def run():
+        return state.run(
+            local_down=down,
+            local_router=router,
+            correction_bias=bias,
+            out_down=latent,
+            out_logits=logits,
+            topk_weights=weights,
+            topk_ids=ids,
+        )
+
+    producers = tuple(partial(produce, i) for i in range(len(cases)))
+    return PreparedCall(
+        run=run,
+        output=(latent, logits, weights, ids),
+        produce=producers[0],
+        benchmark_producers=producers,
+        validate=validate,
+        owners=(state.runtime,),
+    )

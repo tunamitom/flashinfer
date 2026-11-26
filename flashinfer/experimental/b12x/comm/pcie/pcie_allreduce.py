@@ -14,8 +14,10 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation import FrozenMapping, Plan
 from b12x.preparation.types import require_prepared
+from b12x.preparation.device import detect_device
+
+from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, pairwise_device, PcieConfig
 from ._collective_tuning import CollectiveConfig
-from ._tuning import PcieConfig
 
 from .pcie_hierarchical import (
     SUPPORTED_WORLD_SIZES as HIERARCHICAL_WORLD_SIZES,
@@ -188,7 +190,6 @@ class PCIeAllReduce:
         ipc=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
-        joint: bool = False,
     ) -> "PCIeAllReduce":
         world_size = dist.get_world_size(group=exchange_group)
         algorithm = _algorithm_for_world_size(world_size)
@@ -208,7 +209,6 @@ class PCIeAllReduce:
                     ipc=ipc,
                     single_channel=single_channel,
                     max_concurrent_channels=max_concurrent_channels,
-                    joint=joint,
                 )
             except DirectMappingUnavailable:
                 if not qualify_direct:
@@ -335,7 +335,6 @@ class PCIeAllReduce:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
-        joint: bool = False,
     ) -> "PCIeAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -348,7 +347,6 @@ class PCIeAllReduce:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
-            joint=joint,
         )
 
     @property
@@ -486,26 +484,18 @@ class PCIeAllReduce:
         channel_id: Optional[str] = None,
         invocation: FrozenMapping = FrozenMapping(),
         override: PcieConfig | CollectiveConfig | None = None,
-        joint_only: bool = False,
-        joint_cluster_size: int = 1,
+        has_addend: bool = False,
         **call,
     ) -> Plan:
         """Select an existing native channel once, then declare its plan.
 
         Semantic channels must already exist. This does not construct transports,
-        register inputs, allocate workspace, or compile any program. Joint kernels
-        require explicit ``joint_only=True``; ordinary plans use static transports.
-        ``joint_cluster_size=8`` admits phased profiles in a 64-CTA, 512-thread
-        cluster launch. The default retains the ordinary query and launch policy.
+        register inputs, allocate workspace, or compile any program.
         """
         from ._preparation import plan, query_from_runtime
 
-        if type(joint_cluster_size) is not int or joint_cluster_size not in (1, 8):
-            raise ValueError("joint cluster size must be 1 or 8")
-        if joint_cluster_size != 1 and (not joint_only or operation != "all_reduce"):
-            raise ValueError(
-                "clustered joint planning requires joint_only=True and plain all_reduce"
-            )
+        if has_addend and operation != "all_reduce":
+            raise ValueError("fused input addend requires plain all_reduce planning")
 
         if operation not in (
             "all_reduce",
@@ -520,10 +510,11 @@ class PCIeAllReduce:
             )
 
             target = self._runtime._prepared_channel_for_stream(stream, channel_id)
+            addend_call = {"has_addend": True} if has_addend else {}
             query = query_from_runtime(
                 target,
                 surface=f"OneshotAllReduce.{operation}",
-                call={"inp": inp, **call},
+                call={"inp": inp, **addend_call, **call},
             )
             if query.call["stage_input"]:
                 alternatives = oneshot_alternatives(query, target)
@@ -547,45 +538,33 @@ class PCIeAllReduce:
                     native = query_from_runtime(
                         twoshot,
                         surface="PCIeTwoShotBF16.all_reduce",
-                        call={"inp": inp, **call},
+                        call={"inp": inp, **addend_call, **call},
                     )
                     alternatives["twoshot"] = (native, twoshot)
-                    if self._use_bf16_twoshot(inp, output):
-                        default = "twoshot"
-                from ._joint_profile import JOINT_FAMILIES
-
-                alternatives = {
-                    name: value
-                    for name, value in alternatives.items()
-                    if (name in JOINT_FAMILIES) == joint_only
-                }
-                if joint_only:
-                    if not alternatives:
-                        raise ValueError(
-                            "joint-only planning requires a provisioned BF16 joint channel"
-                        )
-                    if default not in alternatives:
-                        default = next(iter(alternatives))
-                    if joint_cluster_size != 1:
+                    if (
+                        self.world_size == 4
+                        and native.call["transport"] == "push"
+                        and not any(key in call for key in ("threads", "block_limit"))
+                        and pairwise_device(detect_device(target.device).identity)
+                    ):
                         from dataclasses import replace
 
-                        alternatives = {
-                            name: (
-                                replace(
-                                    native,
-                                    call=FrozenMapping(
-                                        {
-                                            **native.call,
-                                            "joint_cluster_size": joint_cluster_size,
-                                            "threads": 512,
-                                            "blocks": 64,
-                                        }
-                                    ),
+                        alternatives["twoshot_pairwise"] = (
+                            replace(
+                                native,
+                                call=FrozenMapping(
+                                    dict(
+                                        native.call,
+                                        payload_schedule="pairwise",
+                                        threads=PAIRWISE_THREADS,
+                                        block_limit=PAIRWISE_BLOCKS,
+                                    )
                                 ),
-                                runtime,
-                            )
-                            for name, (native, runtime) in alternatives.items()
-                        }
+                            ),
+                            twoshot,
+                        )
+                    if self._use_bf16_twoshot(inp, output):
+                        default = "twoshot"
                 return collective_plan(
                     alternatives,
                     default=default,
@@ -593,9 +572,9 @@ class PCIeAllReduce:
                     invocation=invocation,
                     override=override,
                 )
-        if joint_only:
+        if has_addend:
             raise ValueError(
-                "joint-only planning requires a staged all-peer BF16 collective"
+                "fused input addend requires a single-channel staged BF16 all-reduce"
             )
         if operation == "all_reduce" and self._use_bf16_twoshot(inp, call.get("out")):
             query = query_from_runtime(
@@ -626,6 +605,7 @@ class PCIeAllReduce:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         blocks: Optional[int] = None,
         stream: object = None,
@@ -637,6 +617,7 @@ class PCIeAllReduce:
                 raise ValueError(
                     "two-shot all-reduce uses its prepared staging and launch geometry"
                 )
+            addend_kwargs = {"addend": addend} if addend is not None else {}
             if stream is not None:
                 with torch.cuda.stream(stream):
                     return self._bf16_twoshot.all_reduce(
@@ -645,6 +626,7 @@ class PCIeAllReduce:
                         out=out,
                         threads=state.query.call["threads"],
                         block_limit=state.query.call["block_limit"],
+                        **addend_kwargs,
                     )
             return self._bf16_twoshot.all_reduce(
                 inp,
@@ -652,8 +634,13 @@ class PCIeAllReduce:
                 out=out,
                 threads=state.query.call["threads"],
                 block_limit=state.query.call["block_limit"],
+                **addend_kwargs,
             )
         if self.algorithm == "hierarchical":
+            if addend is not None:
+                raise ValueError(
+                    "hierarchical all-reduce does not support fused addend"
+                )
             if peer_input_ptrs is not None:
                 raise ValueError(
                     "peer_input_ptrs are unavailable for hierarchical all-reduce"
@@ -675,6 +662,7 @@ class PCIeAllReduce:
             inp,
             plan=plan,
             out=out,
+            addend=addend,
             peer_input_ptrs=peer_input_ptrs,
             stream=stream,
             channel_id=channel_id,
