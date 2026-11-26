@@ -17,7 +17,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute.ops import LOG2_E
@@ -38,7 +38,6 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.packed import byte_perm, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
-    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_b16,
     ld_global_nc_u32,
@@ -2613,7 +2612,7 @@ class UnifiedPrefillMGKernel:
             else:
                 cute.arch.setmaxregister_decrease(_IO_REGS)
             io_lane = tid - Int32(self.math_threads)
-            kv_l2_policy = create_l2_evict_first_policy()
+            kv_l2_policy = Uint64(0)
 
             # PROLOGUE: gather tile 0. For has_extra the launcher ASSERTs
             # num_main_tiles>=1 (topk==128 => 2), so tile 0 is ALWAYS the MAIN
@@ -4144,7 +4143,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # v5: latent_scale_per_token joins the key (per-candidate fp32 scale
         # read from kv_sc smem). In that mode the launch scalar is dead, so the
         # identity fold is forced ON -- no per-scalar variants get compiled.
-        5,
+        # v6: remove L2 evict-first hint from cp.async.bulk KV gathers so
+        # reused compressed KV pools retain normal L2 residency (0-ULP).
+        6,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

@@ -13,7 +13,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.memory import (
-    cp_async_bulk_g2s_mbar_l2hint,
+    cp_async_bulk_g2s_mbar,
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
     shared_ptr_to_u32,
@@ -142,12 +142,11 @@ def io_issue_gather_dsv4_nope(
             block_idx = idx // page_block_size
             local_idx = idx - block_idx * page_block_size
             data_base_off = Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-            cp_async_bulk_g2s_mbar_l2hint(
+            cp_async_bulk_g2s_mbar(
                 kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                 get_ptr_as_int64(kv_cache_u8, data_base_off),
                 _nope,
                 full_mbar_u32,
-                cache_policy,
             )
         eo += Int32(io_threads)
 
@@ -285,11 +284,10 @@ def io_issue_gather_glm_mg(
             local_idx = idx - block_idx * page_block_size
             data_base_off = Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
             # NoPE + inline fp32 scales (528B) -> kv_fp8 row.
-            cp_async_bulk_g2s_mbar_l2hint(
+            cp_async_bulk_g2s_mbar(
                 kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                 get_ptr_as_int64(kv_cache_u8, data_base_off),
                 _nope,
                 full_mbar_u32,
-                cache_policy,
             )
         eo += Int32(io_threads)
