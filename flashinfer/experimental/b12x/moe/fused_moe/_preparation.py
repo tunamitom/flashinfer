@@ -156,10 +156,10 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
             "w4a16_a4_prefill_terms": (
-                a4_prefill_terms() if a4_enabled and a4_prefill is None else 1
+                a4_prefill_terms() if a4_enabled else 1
             ),
             "w4a16_a4_prefill_warps": (
-                a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
+                a4_prefill_warps() if a4_enabled else 8
             ),
             "w4a16_prefill_fused_sum": prefill_fused_sum_enabled(),
             "w4a16_skip_empty_m_blocks": _impl.os.environ.get(
@@ -775,6 +775,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             ordinal=core.device.index,
         )
         a4_prefill = None
+        from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
+            cooperative_reserve_sms,
+        )
         from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
             a4_prefill_supported,
             compile_w4a16_a4_prefill,
@@ -795,13 +798,15 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 intermediate_size=core.n,
             )
         ):
+            raw_sms = int(props.multi_processor_count)
+            a4_sms = raw_sms - cooperative_reserve_sms(raw_sms)
             a4_args = dict(
                 tokens=tokens,
                 topk=core.num_topk,
                 hidden_size=core.k,
                 intermediate_size=core.n,
                 num_experts=core.weight_E,
-                sms=int(props.multi_processor_count),
+                sms=a4_sms,
                 ordinal=core.device.index,
                 fast_math=bool(caps.w4a16_fast_math),
                 terms=caps.w4a16_a4_prefill_terms,
