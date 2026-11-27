@@ -334,13 +334,23 @@ class PCIeDmaAllReduce:
             self._send_counters_base = self._send_counters.data_ptr()
             self._wait_counters_base = self._wait_counters.data_ptr()
             self._wait_done_base = self._wait_done.data_ptr()
-            self._copy_stream = torch.cuda.Stream(device=self.device)
-            self._flag_stream = torch.cuda.Stream(device=self.device)
+            self._copy_stream = _create_high_priority_stream(self.device)
+            self._flag_stream = _create_high_priority_stream(self.device)
             # Separate CE/flag streams for the a2a broadcast phase so allgather
             # traffic overlaps reduce-scatter traffic instead of queueing
-            # behind it.
-            self._ag_copy_stream = torch.cuda.Stream(device=self.device)
-            self._ag_flag_stream = torch.cuda.Stream(device=self.device)
+            # behind it. Dedicated high-priority non-pooled streams keep flag
+            # publications ahead of overlapping normal-priority compute and
+            # avoid aliasing PyTorch's round-robin stream pool during capture.
+            self._ag_copy_stream = _create_high_priority_stream(self.device)
+            self._ag_flag_stream = _create_high_priority_stream(self.device)
+            self._owned_streams.extend(
+                (
+                    self._copy_stream,
+                    self._flag_stream,
+                    self._ag_copy_stream,
+                    self._ag_flag_stream,
+                )
+            )
             # Persistent cross-stream events: captured graphs keep references to
             # recorded events, so per-call temporaries must not be destroyed.
             self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]

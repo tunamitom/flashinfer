@@ -1423,11 +1423,13 @@ def _uses_block_fp8_gemv(query) -> bool:
 def _plan_fixed_block_fp8_gemv(query, *, invocation, override):
     from ._tuning import FIXED_TUNING
 
+    row_tiles = (query.max_rows + 7) // 8
+
     def materialize(selection, device):
         from ._block_fp8_gemv import compile_block_fp8_gemv
 
         program = compile_block_fp8_gemv(
-            device.ordinal, query.out_features, query.in_features
+            device.ordinal, query.out_features, query.in_features, row_tiles
         )
         target = torch.device("cuda", device.ordinal)
         return _FixedExecutionState(query, target, None, None, None, True, gemv=program)
@@ -1444,6 +1446,7 @@ def _plan_fixed_block_fp8_gemv(query, *, invocation, override):
                 CompileJob.DEVICE_ORDINAL,
                 query.out_features,
                 query.in_features,
+                row_tiles,
             ),
         ),
         _memory_requirements=lambda config, device: MemoryRequirements(),

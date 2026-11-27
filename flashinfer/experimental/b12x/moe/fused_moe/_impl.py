@@ -818,6 +818,7 @@ class TPMoEPlan:
     max_tokens_per_launch: int
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
+    reserve_sms: int = 0
 
     @property
     def deterministic_output(self) -> bool:
@@ -2322,7 +2323,7 @@ _MICRO_MAX_TOKENS = 8
 _COMPACT_W4A8_MAX_TOKENS = 16
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
-_W4A8_DECODE_MAX_ROUTED_ROWS = 64
+_W4A8_DECODE_MAX_ROUTED_ROWS = 512
 _DIRECT_ROUTING_MAX_ROUTED_ROWS = 32
 _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
@@ -7631,6 +7632,7 @@ def plan_tp_moe_execution(
     apply_router_weight_on_input: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
+    reserve_sms: int = 0,
 ) -> TPMoEPlan:
     """Lower one recipe from an authoritative weight-preparation plan.
 
@@ -7837,6 +7839,7 @@ def plan_tp_moe_execution(
         dynamic_physical_tiles=dynamic_physical_tiles,
         dynamic_task_capacity=dynamic_task_capacity,
         decode_config=decode_config,
+        reserve_sms=reserve_sms,
     )
 
 
@@ -9219,6 +9222,7 @@ def plan_tp_moe_scratch(
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
+        reserve_sms=caps.reserve_sms,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     core_workspace_plan = _plan_core_workspace(
@@ -12195,12 +12199,7 @@ def _launch_dynamic_flat(
             )
         effective_mac = min(effective_mac, direct_task_count)
     if (
-        (
-            external_route_plan
-            or w4a8_n64_repacked
-            or (w4a8_repacked and n % 128 == 0 and selected_tile_m <= 32)
-        )
-        and policy_max_active_clusters > 0
+        policy_max_active_clusters > 0
         and _first_env(
             f"B12X_{mac_backend.upper()}_MAX_ACTIVE_CLUSTERS",
             "B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS",
@@ -14355,6 +14354,29 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
             )
+        w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
+        policy_max_clusters = decode_config.max_active_clusters
+        if plan.reserve_sms > 0:
+            sms = get_num_sm(a.device)
+            if plan.reserve_sms >= sms:
+                raise ValueError(
+                    f"reserve_sms must be in [0, {sms}), got {plan.reserve_sms}"
+                )
+            wave = (
+                2
+                if (
+                    dynamic_w4a8_prepared is not None
+                    and not w4a8_n64_repacked
+                    and planned_tile_m <= 32
+                )
+                else 1
+            )
+            capped_clusters = (sms - plan.reserve_sms) * wave
+            policy_max_clusters = (
+                capped_clusters
+                if policy_max_clusters is None
+                else min(policy_max_clusters, capped_clusters)
+            )
         _launch_dynamic(
             workspace=s,
             weights=wv,
@@ -14376,7 +14398,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             quant_mode=quant_mode,
             w4a8_prepared=dynamic_w4a8_prepared,
             csf_inline_scales=inline_scales,
-            w4a8_n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
+            w4a8_n64_repacked=w4a8_n64_repacked,
             nvfp4_materialize_intermediate=decode_config.nvfp4_materialize_intermediate,
             mma_warps=decode_config.dynamic_mma_warps,
             materialized_fc1_cta_budget=decode_config.materialized_fc1_cta_budget,
@@ -14388,9 +14410,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             swiglu_beta=swiglu_beta,
             external_route_plan_requested=decode_config.route_planner == "triton",
             policy_max_active_clusters=(
-                -1
-                if decode_config.max_active_clusters is None
-                else decode_config.max_active_clusters
+                -1 if policy_max_clusters is None else policy_max_clusters
             ),
             planned_tile_m=planned_tile_m,
             planned_num_tokens=plan.routed_rows // plan.num_topk,

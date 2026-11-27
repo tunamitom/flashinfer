@@ -23,14 +23,19 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+)
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.bf16_gemv._kernel import _flat
 
-MAX_ROWS = 8
+MAX_ROWS = 32
+_TILE_ROWS = 8
 # Measured on SM120 (benchmarks/experimental/b12x/benchmark_block_fp8_gemv.py, cold L2): 1.1-3x
 # faster than the dense GEMM up to 4096 output features for K in 1536..7168;
 # from 8192 both stream weights at the same rate and the dense GEMM keeps them.
@@ -55,10 +60,13 @@ def supports(rows: int, out_features: int, in_features: int) -> bool:
 class BlockFP8Gemv:
     """``out[m, n] = sum_kb (lhs[m, kb] . rhs[n, kb]) * lhs_scale[m, kb] * rhs_scale[n // 128, kb]``."""
 
-    def __init__(self, n: int, k: int):
+    def __init__(self, n: int, k: int, row_tiles: int = 1):
         if k % 128:
             raise ValueError("block-FP8 GEMV requires K to be a multiple of 128")
+        if not 1 <= int(row_tiles) <= MAX_ROWS // _TILE_ROWS:
+            raise ValueError(f"block-FP8 GEMV row_tiles must be in 1..{MAX_ROWS // _TILE_ROWS}")
         self.n, self.k = int(n), int(k)
+        self.row_tiles = int(row_tiles)
         self.blocks = self.k // 128
         self.blocks_per_warp = (self.blocks + _WARPS - 1) // _WARPS
 
@@ -68,7 +76,7 @@ class BlockFP8Gemv:
 
         SharedStorage.__annotations__ = {
             "partials": cute.struct.Align[
-                cute.struct.MemRange[Float32, _WARPS * _LANES * 4], 16
+                cute.struct.MemRange[Float32, _WARPS * _LANES * 4 * self.row_tiles], 16
             ],
         }
         return cute.struct(SharedStorage)
@@ -117,97 +125,117 @@ class BlockFP8Gemv:
         # Clamped loads keep partial tiles in bounds; their stores are masked.
         row_a = cutlass.min(first + group, Int32(self.n - 1))
         row_b = cutlass.min(first + group + 8, Int32(self.n - 1))
-        token = cutlass.min(group, rows - 1)
-        col0 = cutlass.min(quad * 2, rows - 1)
-        col1 = cutlass.min(quad * 2 + 1, rows - 1)
         rhs_base = get_ptr_as_int64(rhs, Int64(0))
         lhs_base = get_ptr_as_int64(lhs, Int64(0))
         k = Int64(self.k)
         # 16 features never straddle a 128-row scale block.
         scale_row = Int64(first // 128) * self.blocks
         unit = Uint32(_UNIT_E8M0)
-        acc0 = Float32(0.0)
-        acc1 = Float32(0.0)
-        acc2 = Float32(0.0)
-        acc3 = Float32(0.0)
+        acc0 = [Float32(0.0) for _ in range(self.row_tiles)]
+        acc1 = [Float32(0.0) for _ in range(self.row_tiles)]
+        acc2 = [Float32(0.0) for _ in range(self.row_tiles)]
+        acc3 = [Float32(0.0) for _ in range(self.row_tiles)]
         for step in cutlass.range_constexpr(self.blocks_per_warp):
             kb = warp * self.blocks_per_warp + step
             if kb < self.blocks:
                 offset = Int64(kb * 128 + quad * 32)
                 pa = rhs_base + Int64(row_a) * k + offset
                 pb = rhs_base + Int64(row_b) * k + offset
-                px = lhs_base + Int64(token) * k + offset
                 wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
                 wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
                 wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
                 wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                d0 = Float32(0.0)
-                d1 = Float32(0.0)
-                d2 = Float32(0.0)
-                d3 = Float32(0.0)
-                for s in cutlass.range_constexpr(4):
-                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                        d0,
-                        d1,
-                        d2,
-                        d3,
-                        wa[2 * s],
-                        wb[2 * s],
-                        wa[2 * s + 1],
-                        wb[2 * s + 1],
-                        xs[2 * s],
-                        xs[2 * s + 1],
-                        unit,
-                        unit,
-                    )
                 weight_scale = rhs_scale[scale_row + Int64(kb)]
-                s0 = weight_scale * lhs_scale[Int64(col0) * self.blocks + Int64(kb)]
-                s1 = weight_scale * lhs_scale[Int64(col1) * self.blocks + Int64(kb)]
-                acc0 = acc0 + d0 * s0
-                acc1 = acc1 + d1 * s1
-                acc2 = acc2 + d2 * s0
-                acc3 = acc3 + d3 * s1
+                for t in cutlass.range_constexpr(self.row_tiles):
+                    row_base = Int32(t * _TILE_ROWS)
+                    token = cutlass.min(row_base + group, rows - 1)
+                    col0 = cutlass.min(row_base + quad * 2, rows - 1)
+                    col1 = cutlass.min(row_base + quad * 2 + 1, rows - 1)
+                    px = lhs_base + Int64(token) * k + offset
+                    # Coherent global loads keep activations safe across dependent graph edges.
+                    x0, x1, x2, x3 = ld_global_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    d0 = Float32(0.0)
+                    d1 = Float32(0.0)
+                    d2 = Float32(0.0)
+                    d3 = Float32(0.0)
+                    for s in cutlass.range_constexpr(4):
+                        d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                            d0,
+                            d1,
+                            d2,
+                            d3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                            unit,
+                            unit,
+                        )
+                    s0 = weight_scale * lhs_scale[Int64(col0) * self.blocks + Int64(kb)]
+                    s1 = weight_scale * lhs_scale[Int64(col1) * self.blocks + Int64(kb)]
+                    acc0[t] = acc0[t] + d0 * s0
+                    acc1[t] = acc1[t] + d1 * s1
+                    acc2[t] = acc2[t] + d2 * s0
+                    acc3[t] = acc3[t] + d3 * s1
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
-        partials = storage.partials.get_tensor(cute.make_layout((_WARPS * _LANES * 4,)))
-        base = (warp * _LANES + lane) * 4
-        partials[base] = acc0
-        partials[base + 1] = acc1
-        partials[base + 2] = acc2
-        partials[base + 3] = acc3
+        partials = storage.partials.get_tensor(
+            cute.make_layout((_WARPS * _LANES * 4 * self.row_tiles,))
+        )
+        stride_t = _WARPS * _LANES * 4
+        for t in cutlass.range_constexpr(self.row_tiles):
+            base = Int32(t * stride_t) + (warp * _LANES + lane) * 4
+            partials[base] = acc0[t]
+            partials[base + 1] = acc1[t]
+            partials[base + 2] = acc2[t]
+            partials[base + 3] = acc3[t]
         cute.arch.sync_threads()
         if warp == 0:
-            for e in cutlass.range_constexpr(4):
-                total = Float32(0.0)
-                for w in cutlass.range_constexpr(_WARPS):
-                    total = total + partials[Int32(w * _LANES * 4) + lane * 4 + e]
-                feature = first + group + (8 if e >= 2 else 0)
-                row = quad * 2 + (e % 2)
-                if feature < self.n and row < rows:
-                    output[Int64(row) * self.n + Int64(feature)] = total.to(BFloat16)
+            for t in cutlass.range_constexpr(self.row_tiles):
+                row_base = Int32(t * _TILE_ROWS)
+                for e in cutlass.range_constexpr(4):
+                    total = Float32(0.0)
+                    for w in cutlass.range_constexpr(_WARPS):
+                        total = total + partials[
+                            Int32(t * stride_t + w * _LANES * 4) + lane * 4 + e
+                        ]
+                    feature = first + group + (8 if e >= 2 else 0)
+                    row = row_base + quad * 2 + (e % 2)
+                    if feature < self.n and row < rows:
+                        output[Int64(row) * self.n + Int64(feature)] = total.to(BFloat16)
 
 
 @program_cache(scope="preparation")
-def compile_block_fp8_gemv(ordinal: int, n: int, k: int):
+def compile_block_fp8_gemv(ordinal: int, n: int, k: int, row_tiles: int = 1):
     fake = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
         for dtype, align in zip(_TYPES, _ALIGN, strict=True)
     )
+    row_tiles = int(row_tiles)
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
-            BlockFP8Gemv(n, k),
+            BlockFP8Gemv(n, k, row_tiles=row_tiles),
             *fake,
             Int32(1),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("gemm.block_fp8.gemv", 2, (n, k)),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.block_fp8.gemv", 4, (n, k, row_tiles)
+            ),
         )
 
+    max_rows = row_tiles * _TILE_ROWS
+
     def run(lhs, lhs_scale, rhs, rhs_scale, output, stream=None):
+        if lhs.shape[0] > max_rows:
+            raise ValueError(
+                f"block-FP8 GEMV compiled for at most {max_rows} rows, got {lhs.shape[0]}"
+            )
         tensors = (lhs, lhs_scale, rhs, rhs_scale, output)
         pointers = tuple(
             make_ptr(
