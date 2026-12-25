@@ -38,7 +38,7 @@ SUPPORTED_DTYPES = {
 }
 ALL_TO_ALL_DTYPES = frozenset((*SUPPORTED_DTYPES, torch.float8_e4m3fn, torch.uint8))
 ALL_TO_ALL_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10, 16)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10, 12, 16)
 FLAG_STRIDE = 128
 FLAG_SLOTS = 272
 _CROSS_FLAG_BASE = 64
@@ -620,10 +620,10 @@ class PCIeDmaAllReduce:
         # Explicit argument wins over the environment so integrations can
         # plumb the mode through their own configuration.
         self._fp8 = _normalize_fp8_mode(fp8) if fp8 is not None else _fp8_mode()
-        if self.world_size == 16 and self._fp8:
+        if self.world_size in (12, 16) and self._fp8:
             raise ValueError(
-                "TP16 4x4 PCIe DMA ring supports lossless BF16/FP16/FP32 only; "
-                f"got compressed mode {self._fp8!r}"
+                f"TP{self.world_size} {self.world_size // 4}x4 PCIe DMA ring supports "
+                f"lossless BF16/FP16/FP32 only; got compressed mode {self._fp8!r}"
             )
         self._owned_streams: list[torch.cuda.ExternalStream] = []
         self._copy_stream = None
@@ -633,8 +633,10 @@ class PCIeDmaAllReduce:
         self._local_accum: torch.Tensor | None = None
         self._flag_slots = FLAG_SLOTS
         flags_bytes = FLAG_SLOTS * FLAG_STRIDE
-        if self.world_size == 16:
-            self._scratch_slots = 16
+        if self.world_size in (12, 16):
+            num_islands = self.world_size // 4
+            self._num_islands = num_islands
+            self._scratch_slots = 4 * num_islands
             self.all_reduce_capable = True
             self.half_slot_all_reduce = False
             self._ar_slot_stride = self.shard_capacity
@@ -642,8 +644,8 @@ class PCIeDmaAllReduce:
             self._island, self._lane = divmod(self.rank, 4)
             self._intra_nxt = 4 * self._island + (self._lane + 1) % 4
             self._intra_prv = 4 * self._island + (self._lane - 1) % 4
-            self._cross_nxt = 4 * ((self._island + 1) % 4) + self._lane
-            self._cross_prv = 4 * ((self._island - 1) % 4) + self._lane
+            self._cross_nxt = 4 * ((self._island + 1) % num_islands) + self._lane
+            self._cross_prv = 4 * ((self._island - 1) % num_islands) + self._lane
             peer_ranks = (
                 self._intra_nxt,
                 self._intra_prv,
@@ -652,7 +654,7 @@ class PCIeDmaAllReduce:
             )
             counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
             header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
-            slab_bytes = header_bytes + 16 * self.shard_capacity
+            slab_bytes = header_bytes + self._scratch_slots * self.shard_capacity
             self.slab_bytes = slab_bytes
             self._slab_nbytes = slab_bytes
             self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
@@ -677,7 +679,9 @@ class PCIeDmaAllReduce:
             self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
             # Local-only ping-pong accumulators for RS (never IPC-exported).
             self._local_accum = torch.empty(
-                8 * self.shard_capacity, dtype=torch.uint8, device=self.device
+                2 * num_islands * self.shard_capacity,
+                dtype=torch.uint8,
+                device=self.device,
             )
             try:
                 self._copy_stream = _create_high_priority_stream(self.device)
@@ -807,7 +811,7 @@ class PCIeDmaAllReduce:
         self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
         memop_requested = (
             bool(use_memop_sync)
-            and self.world_size != 16
+            and self.world_size not in (12, 16)
             and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
         )
         if memop_requested:
@@ -833,7 +837,7 @@ class PCIeDmaAllReduce:
         self._use_halfslot_direct_dst = bool(use_halfslot_direct_dst)
         self._use_sym_ag_fast = int(sym_ag_fast_mode)
         if (
-            self.world_size != 16
+            self.world_size not in (12, 16)
             and not self.all_reduce_capable
             and not self._fp8
             and bool(half_slot_all_reduce)
@@ -1650,7 +1654,7 @@ class PCIeDmaAllReduce:
                 graph.replay()
                 out.view(-1).copy_(result[:elements])
                 return out
-        if self.world_size == 16:
+        if self.world_size in (12, 16):
             return self._run_prepared_all_reduce_4x4(inp, out=out)
         world = self.world_size
         elem = inp.element_size()
@@ -2047,7 +2051,7 @@ class PCIeDmaAllReduce:
                     f"shard bytes ({shard_elems * elem}) exceeds channel shard_capacity ({self.shard_capacity})"
                 )
             in_base = 0
-        if self.world_size == 16:
+        if self.world_size in (12, 16):
             if (
                 segments is not None
                 or shard_bytes_per_rank is not None
@@ -2107,7 +2111,7 @@ class PCIeDmaAllReduce:
                     "DMA all_gather requires disjoint input and output storage"
                 )
             base = out.data_ptr()
-        if self.world_size == 16:
+        if self.world_size in (12, 16):
             return self._run_prepared_all_gather_4x4(inp, out=out)
         kernels = self._kernels
         pieces = self._pick_ag_pieces(shard_elems, shard_bytes)
@@ -2527,9 +2531,9 @@ class PCIeDmaAllReduce:
     ) -> tuple[torch.Tensor, ...]:
         state.require_runtime(self)
         torch.cuda.set_device(self.device)
-        if self.world_size == 16:
+        if self.world_size in (12, 16):
             raise NotImplementedError(
-                "all_gather_to_scratch is not supported on 4x4 TP=16 DMA channels"
+                f"all_gather_to_scratch is not supported on {self.world_size // 4}x4 TP={self.world_size} DMA channels"
             )
         if inp is not None:
             if not self.should_all_gather(inp):
@@ -2914,10 +2918,10 @@ class PCIeDmaAllReduce:
             raise ValueError(
                 "DMA reduce_scatter requires disjoint input and output storage"
             )
-        if self.world_size == 16:
+        if self.world_size in (12, 16):
             if piece_slice is not None or p2p_done_event is not None:
                 raise ValueError(
-                    "4x4 TP=16 DMA reduce_scatter does not support piece_slice "
+                    f"{self.world_size // 4}x4 TP={self.world_size} DMA reduce_scatter does not support piece_slice "
                     "or p2p_done_event"
                 )
             return self._run_prepared_reduce_scatter_4x4(inp, out=out)
@@ -3479,18 +3483,23 @@ class PCIeDmaAllReduce:
     ) -> torch.Tensor | None:
         kernels = self._kernels
         rank = self.rank
+        num_islands = self._num_islands
         island, lane = self._island, self._lane
         intra_nxt = self._intra_nxt
         cross_nxt = self._cross_nxt
         dtype_code = SUPPORTED_DTYPES[inp.dtype]
         elem = inp.element_size()
-        shard_elems = inp.numel() // 16
+        shard_elems = inp.numel() // self.world_size
         shard_bytes = shard_elems * elem
-        half_bytes = 2 * shard_bytes
         in_base = inp.data_ptr()
         out_base = out.data_ptr() if out_ptr_override is None else int(out_ptr_override)
         accum_a = self._local_accum.data_ptr()
-        accum_b = accum_a + 4 * self.shard_capacity
+        accum_b = accum_a + num_islands * self.shard_capacity
+
+        # Partition the num_islands shards carried by Phase 1 intra-4 ring:
+        # 4 islands -> 2 pieces of 2*S (exact TP16 schedule); 3 islands -> 3 pieces of 1*S.
+        p1_groups = ((0, 1), (2, 3)) if num_islands == 4 else ((0,), (1,), (2,))
+        num_p1 = len(p1_groups)
 
         main = torch.cuda.current_stream(self.device)
         copy_stream = self._copy_stream
@@ -3506,43 +3515,40 @@ class PCIeDmaAllReduce:
             return in_base + (4 * t_island + t_lane) * shard_bytes
 
         def p1_recv(owner: int, step: int) -> int:
-            return self._scratch_base[owner] + step * 4 * self.shard_capacity
+            return self._scratch_base[owner] + step * num_islands * self.shard_capacity
 
         def p2_recv(owner: int, step: int) -> int:
-            return self._scratch_base[owner] + (12 + step) * self.shard_capacity
+            return self._scratch_base[owner] + (3 * num_islands + step) * self.shard_capacity
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
 
-        # Phase 1: Intra-4 ring RS (3 hops x 4*S packed contiguously as 2 pieces of 2*S).
+        # Phase 1: Intra-4 ring RS (3 hops x num_islands*S).
         for k in range(3):
             send_lane = (lane - 1 - k) % 4
             recv_lane = (lane - 2 - k) % 4
             dst_buf = accum_b if k == 1 else accum_a
-            for p in range(2):
-                slot = k * 2 + p
-                t0, t1 = 2 * p, 2 * p + 1
+            for p, group in enumerate(p1_groups):
+                slot = k * num_p1 + p
+                group_off = group[0] * shard_bytes
+                group_bytes = len(group) * shard_bytes
                 with torch.cuda.stream(copy_stream):
                     if k > 0:
                         copy_stream.wait_event(add_done[p])
                     if k == 0:
-                        kernels.dma_copy(
-                            p1_recv(intra_nxt, 0) + t0 * shard_bytes,
-                            in_shard_ptr(t0, send_lane),
-                            shard_bytes,
-                        )
-                        kernels.dma_copy(
-                            p1_recv(intra_nxt, 0) + t1 * shard_bytes,
-                            in_shard_ptr(t1, send_lane),
-                            shard_bytes,
-                        )
+                        for t in group:
+                            kernels.dma_copy(
+                                p1_recv(intra_nxt, 0) + t * shard_bytes,
+                                in_shard_ptr(t, send_lane),
+                                shard_bytes,
+                            )
                     else:
                         src_buf = accum_a if k == 1 else accum_b
                         kernels.dma_copy(
-                            p1_recv(intra_nxt, k) + p * half_bytes,
-                            src_buf + p * half_bytes,
-                            half_bytes,
+                            p1_recv(intra_nxt, k) + group_off,
+                            src_buf + group_off,
+                            group_bytes,
                         )
                     copied_intra[slot].record(copy_stream)
                 with torch.cuda.stream(flag_stream):
@@ -3554,33 +3560,27 @@ class PCIeDmaAllReduce:
                     sent_intra[slot].record(flag_stream)
                 if k == 2:
                     # Wait for k=1 CE read of accum_a[p] before overwriting with intra_sum.
-                    main.wait_event(copied_intra[2 + p])
+                    main.wait_event(copied_intra[num_p1 + p])
                 main.wait_event(sent_intra[slot])
                 kernels.dma_wait_flag(
                     self._flag_ptr(rank, slot),
                     self._wait_counter_ptr(slot),
                 )
-                kernels.dma_add(
-                    dst_buf + t0 * shard_bytes,
-                    in_shard_ptr(t0, recv_lane),
-                    p1_recv(rank, k) + t0 * shard_bytes,
-                    shard_elems,
-                    dtype_code,
-                )
-                kernels.dma_add(
-                    dst_buf + t1 * shard_bytes,
-                    in_shard_ptr(t1, recv_lane),
-                    p1_recv(rank, k) + t1 * shard_bytes,
-                    shard_elems,
-                    dtype_code,
-                )
+                for t in group:
+                    kernels.dma_add(
+                        dst_buf + t * shard_bytes,
+                        in_shard_ptr(t, recv_lane),
+                        p1_recv(rank, k) + t * shard_bytes,
+                        shard_elems,
+                        dtype_code,
+                    )
                 add_done[p].record(main)
 
         # Ensure Phase 1 k=2 CE reads of accum_b have completed before Phase 2 reuses accum_b.
-        main.wait_event(copied_intra[4])
-        main.wait_event(copied_intra[5])
+        for p in range(num_p1):
+            main.wait_event(copied_intra[2 * num_p1 + p])
 
-        # Phase 2: Cross-4 ring RS (3 hops x 1*S -> direct write into out on k=2).
+        # Phase 2: Cross-island ring RS ((num_islands - 1) hops x 1*S -> direct write into out on final hop).
         p2 = 2 if (shard_elems % 16 == 0 and shard_bytes >= (512 << 10)) else 1
         if (
             1 <= self._pieces_override <= 2
@@ -3592,10 +3592,10 @@ class PCIeDmaAllReduce:
         cross_acc0 = accum_b
         cross_acc1 = accum_b + self.shard_capacity
 
-        for k in range(3):
-            send_island = (island - 1 - k) % 4
-            recv_island = (island - 2 - k) % 4
-            final_step = k == 2
+        for k in range(num_islands - 1):
+            send_island = (island - 1 - k) % num_islands
+            recv_island = (island - 2 - k) % num_islands
+            final_step = k == num_islands - 2
             for p in range(p2):
                 ev_idx = k * p2 + p
                 slot = _CROSS_FLAG_BASE + ev_idx
@@ -3609,7 +3609,10 @@ class PCIeDmaAllReduce:
                 with torch.cuda.stream(copy_stream):
                     if k == 0:
                         if p == 0:
-                            copy_stream.wait_event(add_done[send_island // 2])
+                            group_idx = (
+                                send_island // 2 if num_islands == 4 else send_island
+                            )
+                            copy_stream.wait_event(add_done[group_idx])
                     else:
                         copy_stream.wait_event(p2_add_done[p])
                     kernels.dma_copy(send_dst, send_src, p2_bytes)
@@ -3654,6 +3657,7 @@ class PCIeDmaAllReduce:
     ) -> torch.Tensor:
         kernels = self._kernels
         rank = self.rank
+        num_islands = self._num_islands
         island, lane = self._island, self._lane
         intra_nxt = self._intra_nxt
         cross_nxt = self._cross_nxt
@@ -3666,9 +3670,11 @@ class PCIeDmaAllReduce:
             inp.numel() if shard_elems_override is None else int(shard_elems_override)
         )
         shard_bytes = shard_elems * elem
-        half_bytes = 2 * shard_bytes
         in_base = inp.data_ptr() if in_ptr_override is None else int(in_ptr_override)
         out_base = out.data_ptr()
+
+        p2_groups = ((0, 1), (2, 3)) if num_islands == 4 else ((0,), (1,), (2,))
+        num_p2 = len(p2_groups)
 
         main = torch.cuda.current_stream(self.device)
         copy_stream = self._copy_stream
@@ -3684,12 +3690,15 @@ class PCIeDmaAllReduce:
             return out_base + (4 * t_island + t_lane) * shard_bytes
 
         def p1_slot(owner: int, t_island: int) -> int:
-            # Packed contiguously by shard_bytes within the first 4*shard_capacity region
-            # so Phase 2 forwards [0..3] as two contiguous 2*shard_bytes pieces.
+            # Packed contiguously by shard_bytes within the first num_islands*shard_capacity region
+            # so Phase 2 forwards [0..num_islands-1] as contiguous piece groups.
             return self._scratch_base[owner] + t_island * shard_bytes
 
         def p2_slot(owner: int, step: int) -> int:
-            return self._scratch_base[owner] + (step + 1) * 4 * self.shard_capacity
+            return (
+                self._scratch_base[owner]
+                + (step + 1) * num_islands * self.shard_capacity
+            )
 
         p1 = 2 if (shard_elems % 16 == 0 and shard_bytes >= (512 << 10)) else 1
         if (
@@ -3708,10 +3717,10 @@ class PCIeDmaAllReduce:
         kernels.dma_sm_copy(p1_slot(rank, island), in_base, shard_bytes)
         kernels.dma_sm_copy(out_shard_ptr(island, lane), in_base, shard_bytes)
 
-        # Phase 1: Cross-4 ring AG (3 hops x 1*S).
-        for k in range(3):
-            send_island = (island - k) % 4
-            recv_island = (island - k - 1) % 4
+        # Phase 1: Cross-island ring AG ((num_islands - 1) hops x 1*S).
+        for k in range(num_islands - 1):
+            send_island = (island - k) % num_islands
+            recv_island = (island - k - 1) % num_islands
             for p in range(p1):
                 ev_idx = k * p1 + p
                 slot = _CROSS_FLAG_BASE + ev_idx
@@ -3746,23 +3755,24 @@ class PCIeDmaAllReduce:
 
         self._p1_done.record(main)
 
-        # Phase 2: Intra-4 ring AG (3 hops x 4*S as 2 contiguous 2*S pieces).
+        # Phase 2: Intra-4 ring AG (3 hops x num_islands*S).
         for k in range(3):
             recv_lane = (lane - k - 1) % 4
-            for p in range(2):
-                slot = k * 2 + p
-                t0, t1 = 2 * p, 2 * p + 1
+            for p, group in enumerate(p2_groups):
+                slot = k * num_p2 + p
+                group_off = group[0] * shard_bytes
+                group_bytes = len(group) * shard_bytes
                 send_src = (
                     p1_slot(rank, 0) if k == 0 else p2_slot(rank, k - 1)
-                ) + p * half_bytes
-                send_dst = p2_slot(intra_nxt, k) + p * half_bytes
+                ) + group_off
+                send_dst = p2_slot(intra_nxt, k) + group_off
                 with torch.cuda.stream(copy_stream):
                     if k == 0:
                         if p == 0:
                             copy_stream.wait_event(self._p1_done)
                     else:
                         copy_stream.wait_event(add_done[p])
-                    kernels.dma_copy(send_dst, send_src, half_bytes)
+                    kernels.dma_copy(send_dst, send_src, group_bytes)
                     copied_intra[slot].record(copy_stream)
                 with torch.cuda.stream(flag_stream):
                     flag_stream.wait_event(copied_intra[slot])
@@ -3777,16 +3787,12 @@ class PCIeDmaAllReduce:
                     self._wait_counter_ptr(slot),
                 )
                 add_done[p].record(main)
-                kernels.dma_sm_copy(
-                    out_shard_ptr(t0, recv_lane),
-                    p2_slot(rank, k) + t0 * shard_bytes,
-                    shard_bytes,
-                )
-                kernels.dma_sm_copy(
-                    out_shard_ptr(t1, recv_lane),
-                    p2_slot(rank, k) + t1 * shard_bytes,
-                    shard_bytes,
-                )
+                for t in group:
+                    kernels.dma_sm_copy(
+                        out_shard_ptr(t, recv_lane),
+                        p2_slot(rank, k) + t * shard_bytes,
+                        shard_bytes,
+                    )
 
         self._finish_4x4_handshake(main)
         return out
@@ -3794,15 +3800,17 @@ class PCIeDmaAllReduce:
     def _run_prepared_all_reduce_4x4(
         self, inp: torch.Tensor, *, out: torch.Tensor
     ) -> torch.Tensor:
-        # Slot 6 of _local_accum is unused by RS Phase 2 (which uses slots 0..5),
-        # so RS writes the reduced shard there and AG gathers it into out cleanly.
-        shard_ptr = self._local_accum.data_ptr() + 6 * self.shard_capacity
+        # Slot (2 * num_islands - 2) of _local_accum (slot 4 on 3x4, slot 6 on 4x4)
+        # is unused by RS Phase 2, so RS writes the reduced shard there and AG
+        # gathers it into out cleanly.
+        shard_slot = 2 * self._num_islands - 2
+        shard_ptr = self._local_accum.data_ptr() + shard_slot * self.shard_capacity
         self._run_prepared_reduce_scatter_4x4(inp, out_ptr_override=shard_ptr)
         self._run_prepared_all_gather_4x4(
             None,
             out=out,
             in_ptr_override=shard_ptr,
-            shard_elems_override=inp.numel() // 16,
+            shard_elems_override=inp.numel() // self.world_size,
             elem_size_override=inp.element_size(),
         )
         return out

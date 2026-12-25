@@ -29,7 +29,7 @@ from .pcie_oneshot import (
 )
 
 
-SUPPORTED_WORLD_SIZES = (16,)
+SUPPORTED_WORLD_SIZES = (12, 16)
 SUPPORTED_BLOCKS = (1, 2, 4, 8, 16, 32, 64)
 _ISLAND_SIZE = 4
 _ALIGNMENT = 256
@@ -128,7 +128,7 @@ class PCIeIslandRSAllReduce:
         self.device = _normalize_device(device)
         if self.world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(
-                f"island reduce-scatter requires TP16, got TP{self.world_size}"
+                f"island reduce-scatter requires TP12 or TP16, got TP{self.world_size}"
             )
         if self.device.type != "cuda":
             raise ValueError("island reduce-scatter requires a CUDA device")
@@ -159,12 +159,17 @@ class PCIeIslandRSAllReduce:
         self.threads_override = "B12X_PCIE_ISLAND_RS_THREADS" in os.environ
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
 
+        num_islands = self.world_size // _ISLAND_SIZE
+        self._num_islands = num_islands
         max_pairs = self.max_elements // 2
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
         # slower peer is still consuming from the preceding invocation.
+        # Align to 24 on TP12 (divisible by 3*8) so packet_bytes = quarter_bytes // 3
+        # stays 16-byte aligned without remainder loss.
+        quarter_align = 24 if num_islands == 3 else 8
         self.quarter_capacity = _align_up(
-            (max_pairs + _ISLAND_SIZE - 1) // _ISLAND_SIZE, 8
+            (max_pairs + _ISLAND_SIZE - 1) // _ISLAND_SIZE, quarter_align
         )
         quarter_bytes = self.quarter_capacity * 4
         vector_bytes = quarter_bytes * _ISLAND_SIZE
@@ -173,7 +178,7 @@ class PCIeIslandRSAllReduce:
         self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
         self.slab_bytes = _align_up(
             self.final_offset + 2 * vector_bytes
-        ) + copy_scratch_bytes(self.quarter_capacity)
+        ) + copy_scratch_bytes(self.quarter_capacity, world_size=self.world_size)
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
         self._ipc.cudaSetDevice(self.device.index or 0)
@@ -244,7 +249,7 @@ class PCIeIslandRSAllReduce:
         ):
             return False
         shard_pairs = inp.numel() // (2 * self.world_size)
-        return shard_pairs <= self.quarter_capacity // 4
+        return shard_pairs <= self.quarter_capacity // (self.world_size // _ISLAND_SIZE)
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         if (
@@ -262,7 +267,7 @@ class PCIeIslandRSAllReduce:
         shard_pairs = inp.numel() // 2
         return (
             total_elems <= self.max_elements
-            and shard_pairs <= self.quarter_capacity // 4
+            and shard_pairs <= self.quarter_capacity // (self.world_size // _ISLAND_SIZE)
         )
 
     def should_row_to_col_all_to_all(self, inp: torch.Tensor) -> bool:

@@ -8,7 +8,7 @@ from b12x.comm.pcie import _dma_kernels as dma_kernels
 from b12x.comm.pcie import pcie_dma
 
 
-@pytest.mark.parametrize("world_size", [1, 5, 7, 9, 11, 12, 14])
+@pytest.mark.parametrize("world_size", [1, 5, 7, 9, 11, 14])
 def test_dma_rejects_unreviewed_world_sizes_before_backend_setup(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
@@ -30,8 +30,10 @@ def test_dma_rejects_unreviewed_world_sizes_before_backend_setup(
 
 
 def test_dma_reviewed_world_sizes_match_tp10_accumulator_limit() -> None:
-    assert pcie_dma.SUPPORTED_WORLD_SIZES == (2, 3, 4, 6, 8, 10, 16)
-    ring_fp8_worlds = tuple(w for w in pcie_dma.SUPPORTED_WORLD_SIZES if w != 16)
+    assert pcie_dma.SUPPORTED_WORLD_SIZES == (2, 3, 4, 6, 8, 10, 12, 16)
+    ring_fp8_worlds = tuple(
+        w for w in pcie_dma.SUPPORTED_WORLD_SIZES if w not in (12, 16)
+    )
     assert max(ring_fp8_worlds) - 1 == 9
 
 

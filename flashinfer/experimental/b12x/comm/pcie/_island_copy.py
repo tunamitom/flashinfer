@@ -150,11 +150,12 @@ class _ReduceFour:
 
 
 class _ReduceFourAndCross:
-    """Bit-exact fused local four-way BF16 reduction and four-island cross reduction."""
+    """Bit-exact fused local four-way BF16 reduction and multi-island cross reduction."""
 
-    def __init__(self, threads, self_island):
+    def __init__(self, threads, self_island, num_islands=4):
         self.threads = threads
         self.self_island = int(self_island)
+        self.num_islands = int(num_islands)
 
     @cute.jit
     def __call__(
@@ -190,7 +191,7 @@ class _ReduceFourAndCross:
             | Int64(local_inputs[2].toint())
             | Int64(local_inputs[3].toint())
         )
-        for j in cutlass.range_constexpr(4):
+        for j in cutlass.range_constexpr(self.num_islands):
             if j != self.self_island:
                 mask = mask | Int64(cross_inputs[j].toint())
         aligned = mask % Int64(16) == Int64(0)
@@ -205,7 +206,7 @@ class _ReduceFourAndCross:
                     local_totals = _accumulate_payload_words(local_totals, w, 4)
                 local_packed = _pack_payload_words(local_totals, 4)
                 totals = (Float32(0),) * 8
-                for j in cutlass.range_constexpr(4):
+                for j in cutlass.range_constexpr(self.num_islands):
                     if j == self.self_island:
                         totals = _accumulate_payload_words(totals, local_packed, 4)
                     else:
@@ -223,7 +224,7 @@ class _ReduceFourAndCross:
                 hi += y
             local_word = pack_f32x2_to_bf16x2(lo, hi)
             tlo, thi = Float32(0), Float32(0)
-            for j in cutlass.range_constexpr(4):
+            for j in cutlass.range_constexpr(self.num_islands):
                 w = local_word if j == self.self_island else cross_inputs[j][i]
                 x, y = unpack_bf16x2(w)
                 tlo += x
@@ -299,8 +300,10 @@ class _LocalTransfer:
 class _A2APackLocalPush:
     """Pack rank-owned rows into per-destination-island blocks on all four local lanes."""
 
-    def __init__(self, threads):
+    def __init__(self, threads, num_islands=4):
         self.threads = threads
+        self.num_islands = int(num_islands)
+        self.world_size = 4 * self.num_islands
 
     @cute.jit
     def __call__(
@@ -341,7 +344,7 @@ class _A2APackLocalPush:
                 ) == Int64(0) and c_words % Int64(4) == Int64(0)
                 if aligned:
                     c_v4 = c_words // Int64(4)
-                    total_v4 = Int64(4) * st * c_v4
+                    total_v4 = Int64(self.num_islands) * st * c_v4
                     idx = thread
                     while idx < total_v4:
                         col_v4 = idx % c_v4
@@ -349,9 +352,9 @@ class _A2APackLocalPush:
                         row = tmp % st
                         i_dst = tmp // st
                         r_dst = i_dst * Int64(4) + Int64(p)
-                        src_base = ((row * Int64(16) + r_dst) * c_v4 + col_v4) * Int64(
-                            4
-                        )
+                        src_base = (
+                            (row * Int64(self.world_size) + r_dst) * c_v4 + col_v4
+                        ) * Int64(4)
                         dst_base = (
                             ((i_dst * Int64(4) + Int64(lane)) * st + row) * c_v4
                             + col_v4
@@ -360,7 +363,7 @@ class _A2APackLocalPush:
                         _store_payload_words(dst, dst_base, values, 4)
                         idx += stride
                 else:
-                    total = Int64(4) * st * c_words
+                    total = Int64(self.num_islands) * st * c_words
                     idx = thread
                     while idx < total:
                         col = idx % c_words
@@ -368,7 +371,9 @@ class _A2APackLocalPush:
                         row = tmp % st
                         i_dst = tmp // st
                         r_dst = i_dst * Int64(4) + Int64(p)
-                        src_idx = (row * Int64(16) + r_dst) * c_words + col
+                        src_idx = (
+                            row * Int64(self.world_size) + r_dst
+                        ) * c_words + col
                         dst_idx = (
                             (i_dst * Int64(4) + Int64(lane)) * st + row
                         ) * c_words + col
@@ -376,9 +381,38 @@ class _A2APackLocalPush:
                         idx += stride
 
 
-def copy_scratch_bytes(quarter_words):
-    packet_words = quarter_words // 4
-    return _FLAG_BYTES + (10 * packet_words + 4 * quarter_words) * 4
+def _island_send_root(island: int, distance: int, num_islands: int) -> int:
+    if num_islands == 4:
+        return island ^ distance
+    return (island + distance) % num_islands
+
+
+def _island_recv_root(island: int, distance: int, num_islands: int) -> int:
+    if num_islands == 4:
+        return island ^ distance
+    return (island - distance) % num_islands
+
+
+def _island_distances(num_islands: int) -> tuple[tuple[int, ...], ...]:
+    steps = num_islands - 1
+    return tuple(
+        tuple(1 + (owner + step) % steps for step in range(steps))
+        for owner in range(4)
+    )
+
+
+def _island_cross_peers(rank: int, num_islands: int) -> tuple[int, ...]:
+    island, lane = divmod(rank, 4)
+    return tuple(
+        4 * _island_send_root(island, d, num_islands) + lane
+        for d in range(1, num_islands)
+    )
+
+
+def copy_scratch_bytes(quarter_words, world_size=16):
+    num_islands = world_size // 4
+    packet_words = quarter_words // num_islands
+    return _FLAG_BYTES + ((6 + num_islands) * packet_words + 4 * quarter_words) * 4
 
 
 class PacketTransport:
@@ -433,16 +467,20 @@ class PacketPrograms:
 
 
 @program_cache
-def get_packet_programs(rank, threads, device_index):
+def get_packet_programs(rank, threads, device_index, world_size=16):
     del device_index  # Keep device-local program handles distinct in the process cache.
+    if world_size not in (12, 16):
+        raise ValueError(f"island packet programs require TP12 or TP16, got TP{world_size}")
+    num_islands = world_size // 4
+    total_peers = 3 + (num_islands - 1)
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
+        (total_peers,),
+        _Rendezvous(total_peers),
         ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
+        (ptr,) * total_peers,
+        (ptr,) * total_peers,
     )
     rendezvous3 = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
@@ -471,23 +509,20 @@ def get_packet_programs(rank, threads, device_index):
     )
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
-    cross = tuple(rank ^ (d * 4) for d in (1, 2, 3))
+    cross = _island_cross_peers(rank, num_islands)
 
     reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
-        (threads, island),
-        _ReduceFourAndCross(threads, island),
+        "comm.pcie.island_ce.reduce4_cross_v2",
+        (threads, island, num_islands),
+        _ReduceFourAndCross(threads, island, num_islands),
         (ptr,) * 4,
-        (ptr,) * 4,
+        (ptr,) * num_islands,
         ptr,
         Int64(1),
         Int32(1),
     )
 
-    # All islands sharing a lane visit the same three XOR partners in order.
-    distances = tuple(
-        tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
-    )
+    distances = _island_distances(num_islands)
     transfer = _compile(
         "comm.pcie.hybrid.local_transfer",
         (3, threads),
@@ -516,8 +551,10 @@ def get_packet_programs(rank, threads, device_index):
         timing_blocks=0,
         timing_slices=0,
     ):
-        if len(slab_addresses) != 16:
-            raise ValueError(f"expected 16 slab addresses, got {len(slab_addresses)}")
+        if len(slab_addresses) != world_size:
+            raise ValueError(
+                f"expected {world_size} slab addresses, got {len(slab_addresses)}"
+            )
         if not 1 <= int(blocks) <= MAX_BLOCKS:
             raise ValueError(f"blocks must be in [1, {MAX_BLOCKS}], got {blocks}")
         active_blocks = blocks if active_blocks is None else active_blocks
@@ -548,10 +585,10 @@ def get_packet_programs(rank, threads, device_index):
         # The SM protocol keeps both of its banks through the next SM invocation.
         base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
         bases = tuple(ptr + base_offset for ptr in slab_addresses)
-        packet_bytes = quarter_bytes // 4
+        packet_bytes = quarter_bytes // num_islands
         stage = _FLAG_BYTES
         inbox = stage + 6 * packet_bytes
-        assembled = inbox + 4 * packet_bytes
+        assembled = inbox + num_islands * packet_bytes
         local_base = bases[rank]
 
         def ptr32(address):
@@ -583,7 +620,7 @@ def get_packet_programs(rank, threads, device_index):
 
         pairs = elements // 2
         quarter = (pairs + 3) // 4
-        stripe = (quarter + 3) // 4
+        stripe = (quarter + num_islands - 1) // num_islands
 
         def shard(owner, root):
             begin = min(quarter * owner + stripe * root, (owner + 1) * quarter, pairs)
@@ -614,11 +651,12 @@ def get_packet_programs(rank, threads, device_index):
             inputs, _, count = local_inputs_for(root, generation)
             reduce_four(inputs, self_partial, count, target_stream)
 
-        for batch in range(8):
-            if batch == 4:
-                local_inputs, offset, count = local_inputs_for(island, 3)
+        total_batches = 2 * num_islands
+        for batch in range(total_batches):
+            if batch == num_islands:
+                local_inputs, offset, count = local_inputs_for(island, num_islands - 1)
                 cross_inputs = tuple(
-                    local_base + inbox + j * packet_bytes for j in range(4)
+                    local_base + inbox + j * packet_bytes for j in range(num_islands)
                 )
                 reduce_final(
                     tuple(ptr32(p) for p in local_inputs),
@@ -629,10 +667,12 @@ def get_packet_programs(rank, threads, device_index):
                     stream,
                 )
 
-            if 1 <= batch <= 6:
-                reducing = batch < 4
-                distance = distances[lane][batch - 1 if reducing else batch - 4]
-                peer_root = island ^ distance
+            if 1 <= batch <= total_batches - 2:
+                reducing = batch < num_islands
+                distance = distances[lane][
+                    batch - 1 if reducing else batch - num_islands
+                ]
+                peer_root = _island_send_root(island, distance, num_islands)
                 target = 4 * peer_root + lane
                 started.record(main)
                 transport.wait_event(started)
@@ -651,29 +691,43 @@ def get_packet_programs(rank, threads, device_index):
 
             copies = []
             for target in local:
-                if batch < 4:
+                if batch < num_islands:
                     owner = target % 4
-                    root = island if batch == 3 else island ^ distances[owner][batch]
+                    root = (
+                        island
+                        if batch == num_islands - 1
+                        else _island_send_root(
+                            island, distances[owner][batch], num_islands
+                        )
+                    )
                     offset, count = shard(owner, root)
                     src = input_address + offset
                     dst = local_slot(target, rank, batch)
                 else:
-                    root = island if batch == 4 else island ^ distances[lane][batch - 5]
+                    root = (
+                        island
+                        if batch == num_islands
+                        else _island_recv_root(
+                            island,
+                            distances[lane][batch - num_islands - 1],
+                            num_islands,
+                        )
+                    )
                     offset, count = shard(lane, root)
                     src = local_base + assembled + offset
                     dst = bases[target] + assembled + offset
                 copies.append((ptr32(src), ptr32(dst), count))
             sources, destinations, lengths = zip(*copies)
             transfer(sources, destinations, lengths, active_blocks, stream)
-            if 1 <= batch <= 6:
+            if 1 <= batch <= total_batches - 2:
                 main.wait_event(finished)
                 barrier()
             elif batch == 0:
                 barrier_local()
             else:
-                # Batch 7 only writes intra-island slots of assembled; settle them
+                # Final batch only writes intra-island slots of assembled; settle them
                 # with a 3-peer local barrier so the output copy and SM owner-epoch
-                # advance both retire before the final 6-peer rendezvous.
+                # advance both retire before the final all-peer rendezvous.
                 barrier_local()
                 link.ipc.cudaMemcpyAsync(
                     output_address, local_base + assembled, pairs * 4, int(stream)
@@ -706,9 +760,15 @@ def _setup_packet_context(
     timing_calls,
     rendezvous,
     rendezvous3,
+    *,
+    world_size=16,
+    rendezvous_cross=None,
 ):
-    if len(slab_addresses) != 16:
-        raise ValueError(f"expected 16 slab addresses, got {len(slab_addresses)}")
+    if len(slab_addresses) != world_size:
+        raise ValueError(
+            f"expected {world_size} slab addresses, got {len(slab_addresses)}"
+        )
+    num_islands = world_size // 4
     if not 1 <= int(blocks) <= MAX_BLOCKS:
         raise ValueError(f"blocks must be in [1, {MAX_BLOCKS}], got {blocks}")
     active_blocks = blocks if active_blocks is None else active_blocks
@@ -738,17 +798,18 @@ def _setup_packet_context(
     quarter_bytes = quarter_capacity * 4
     base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
     bases = tuple(ptr + base_offset for ptr in slab_addresses)
-    packet_bytes = quarter_bytes // 4
+    packet_bytes = quarter_bytes // num_islands
     stage = _FLAG_BYTES
     inbox = stage + 6 * packet_bytes
-    assembled = inbox + 4 * packet_bytes
+    assembled = inbox + num_islands * packet_bytes
     local_base = bases[rank]
 
     def ptr32(address):
         return _ptr(Uint32, address, 4)
 
+    island = rank // 4
     local = tuple(rank ^ d for d in (1, 2, 3))
-    cross = tuple(rank ^ (d * 4) for d in (1, 2, 3))
+    cross = _island_cross_peers(rank, num_islands)
     peers = local + cross
     arrivals = tuple(ptr32(local_base + 4 + 4 * p) for p in peers)
     publications = tuple(ptr32(bases[p] + 4 + 4 * rank) for p in peers)
@@ -756,10 +817,12 @@ def _setup_packet_context(
     arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
     publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
     counter3 = ptr32(local_base + 128)
-    # Bytes [208..223] inside _FLAG_BYTES=256 hold disjoint 3-peer cross-island rendezvous slots.
-    arrivals3_cross = tuple(ptr32(local_base + 212 + 4 * i) for i in range(3))
-    publications3_cross = tuple(ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross))
-    counter3_cross = ptr32(local_base + 208)
+    # Bytes [208..227] inside _FLAG_BYTES=256 hold disjoint cross-island rendezvous slots
+    # indexed by sender island (works for both 3 and 4 islands regardless of peer order).
+    arrivals_cross = tuple(ptr32(local_base + 212 + 4 * (p // 4)) for p in cross)
+    publications_cross = tuple(ptr32(bases[p] + 212 + 4 * island) for p in cross)
+    counter_cross = ptr32(local_base + 208)
+    cross_rv = rendezvous3 if rendezvous_cross is None else rendezvous_cross
 
     def barrier():
         rendezvous(counter, publications, arrivals, cu_stream)
@@ -768,7 +831,7 @@ def _setup_packet_context(
         rendezvous3(counter3, publications3, arrivals3, cu_stream)
 
     def barrier_cross():
-        rendezvous3(counter3_cross, publications3_cross, arrivals3_cross, cu_stream)
+        cross_rv(counter_cross, publications_cross, arrivals_cross, cu_stream)
 
     return (
         main,
@@ -793,18 +856,26 @@ def _setup_packet_context(
 
 
 @program_cache
-def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local"):
+def get_reduce_scatter_programs(
+    rank, threads, device_index, transport="sm_local", world_size=16
+):
     del device_index
+    if world_size not in (12, 16):
+        raise ValueError(
+            f"island reduce_scatter requires TP12 or TP16, got TP{world_size}"
+        )
     if transport not in ("sm_local", "ce_local"):
         raise ValueError(f"unsupported island reduce_scatter transport {transport!r}")
+    num_islands = world_size // 4
+    total_peers = 3 + (num_islands - 1)
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
+        (total_peers,),
+        _Rendezvous(total_peers),
         ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
+        (ptr,) * total_peers,
+        (ptr,) * total_peers,
     )
     rendezvous3 = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
@@ -847,15 +918,13 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
     )
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
-    distances = tuple(
-        tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
-    )
+    distances = _island_distances(num_islands)
     reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
-        (threads, island),
-        _ReduceFourAndCross(threads, island),
+        "comm.pcie.island_ce.reduce4_cross_v2",
+        (threads, island, num_islands),
+        _ReduceFourAndCross(threads, island, num_islands),
         (ptr,) * 4,
-        (ptr,) * 4,
+        (ptr,) * num_islands,
         ptr,
         Int64(1),
         Int32(1),
@@ -911,13 +980,14 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             timing_calls,
             rendezvous,
             rendezvous3,
+            world_size=world_size,
         )
         pairs = elements // 2
-        if elements % 32 != 0:
+        if elements % (world_size * 2) != 0:
             raise ValueError(
-                f"island reduce_scatter requires elements divisible by 32, got {elements}"
+                f"island reduce_scatter requires elements divisible by {world_size * 2}, got {elements}"
             )
-        shard_pairs = pairs // 16
+        shard_pairs = pairs // world_size
         if shard_pairs * 4 > packet_bytes:
             raise ValueError("island reduce_scatter shard exceeds packet buffer")
 
@@ -963,15 +1033,19 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         if transport == "ce_local":
             # Flipped engine assignment for compute-overlapped collectives:
             # Intra-4 (55 GB/s, 3 peers) runs on the copy engine (0 SMs), while
-            # cross-4 (14 GB/s, 1 peer) fuses reduce4 + remote store onto 1 SM CTA.
-            for batch in range(4):
+            # cross-island fuses reduce4 + remote store onto 1 SM CTA.
+            for batch in range(num_islands):
                 started.record(main)
                 transport_s.wait_event(started)
                 if shard_pairs:
                     for target in local:
                         owner = target % 4
                         root = (
-                            island if batch == 3 else island ^ distances[owner][batch]
+                            island
+                            if batch == num_islands - 1
+                            else _island_send_root(
+                                island, distances[owner][batch], num_islands
+                            )
                         )
                         offset, count = rank_shard(owner, root)
                         link.ipc.cudaMemcpyAsync(
@@ -982,9 +1056,9 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                         )
                 finished.record(transport_s)
 
-                if 1 <= batch <= 3:
+                if 1 <= batch <= num_islands - 1:
                     distance = distances[lane][batch - 1]
-                    peer_root = island ^ distance
+                    peer_root = _island_send_root(island, distance, num_islands)
                     target = 4 * peer_root + lane
                     dst = bases[target] + inbox + island * packet_bytes
                     inputs, count = local_inputs_for(peer_root, batch - 1)
@@ -996,9 +1070,9 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 else:
                     barrier()
 
-            local_inputs, _ = local_inputs_for(island, 3)
+            local_inputs, _ = local_inputs_for(island, num_islands - 1)
             cross_inputs = tuple(
-                local_base + inbox + j * packet_bytes for j in range(4)
+                local_base + inbox + j * packet_bytes for j in range(num_islands)
             )
             reduce_final(
                 tuple(ptr32(p) for p in local_inputs),
@@ -1012,10 +1086,10 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             barrier()
             return
 
-        for batch in range(4):
-            if 1 <= batch <= 3:
+        for batch in range(num_islands):
+            if 1 <= batch <= num_islands - 1:
                 distance = distances[lane][batch - 1]
-                peer_root = island ^ distance
+                peer_root = _island_send_root(island, distance, num_islands)
                 target = 4 * peer_root + lane
                 dst = bases[target] + inbox + island * packet_bytes
                 started.record(main)
@@ -1030,7 +1104,13 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             copies = []
             for target in local:
                 owner = target % 4
-                root = island if batch == 3 else island ^ distances[owner][batch]
+                root = (
+                    island
+                    if batch == num_islands - 1
+                    else _island_send_root(
+                        island, distances[owner][batch], num_islands
+                    )
+                )
                 offset, count = rank_shard(owner, root)
                 copies.append(
                     (
@@ -1047,8 +1127,10 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 main.wait_event(finished)
                 barrier()
 
-        local_inputs, _ = local_inputs_for(island, 3)
-        cross_inputs = tuple(local_base + inbox + j * packet_bytes for j in range(4))
+        local_inputs, _ = local_inputs_for(island, num_islands - 1)
+        cross_inputs = tuple(
+            local_base + inbox + j * packet_bytes for j in range(num_islands)
+        )
         reduce_final(
             tuple(ptr32(p) for p in local_inputs),
             tuple(ptr32(p) for p in cross_inputs),
@@ -1071,18 +1153,26 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
 
 
 @program_cache
-def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
+def get_all_gather_programs(
+    rank, threads, device_index, transport="sm_local", world_size=16
+):
     del device_index
+    if world_size not in (12, 16):
+        raise ValueError(
+            f"island all_gather requires TP12 or TP16, got TP{world_size}"
+        )
     if transport not in ("sm_local", "ce_local"):
         raise ValueError(f"unsupported island all_gather transport {transport!r}")
+    num_islands = world_size // 4
+    total_peers = 3 + (num_islands - 1)
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
+        (total_peers,),
+        _Rendezvous(total_peers),
         ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
+        (ptr,) * total_peers,
+        (ptr,) * total_peers,
     )
     rendezvous3 = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
@@ -1123,28 +1213,37 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
     other_lanes = tuple(other for other in range(4) if other != lane)
-    distances = tuple(
-        tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
-    )
+    distances = _island_distances(num_islands)
     # Shards settled in local assembled after each step's barrier, coalesced into
     # contiguous spans so D2D copies overlap with the next step's LocalTransfer.
-    step_copy_spans = (
-        (),
-        _coalesced_shard_spans(
-            [4 * island + other for other in other_lanes]
-            + [4 * (island ^ distances[lane][0]) + lane]
-        ),
-        _coalesced_shard_spans(
-            [4 * (island ^ distances[other][0]) + other for other in other_lanes]
-            + [4 * (island ^ distances[lane][1]) + lane]
-        ),
-        _coalesced_shard_spans(
-            [4 * (island ^ distances[other][1]) + other for other in other_lanes]
-            + [4 * (island ^ distances[lane][2]) + lane]
-        ),
-    )
+    step_copy_spans = [()]
+    for step in range(1, num_islands):
+        if step == 1:
+            settled = [4 * island + other for other in other_lanes]
+        else:
+            settled = [
+                4
+                * _island_recv_root(
+                    island, distances[other][step - 2], num_islands
+                )
+                + other
+                for other in other_lanes
+            ]
+        settled.append(
+            4 * _island_recv_root(island, distances[lane][step - 1], num_islands)
+            + lane
+        )
+        step_copy_spans.append(_coalesced_shard_spans(settled))
+    step_copy_spans = tuple(step_copy_spans)
     tail_copy_spans = _coalesced_shard_spans(
-        [4 * (island ^ distances[other][2]) + other for other in other_lanes]
+        [
+            4
+            * _island_recv_root(
+                island, distances[other][num_islands - 2], num_islands
+            )
+            + other
+            for other in other_lanes
+        ]
     )
 
     def run(
@@ -1197,6 +1296,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
             timing_calls,
             rendezvous,
             rendezvous3,
+            world_size=world_size,
         )
         if elements % 2 != 0:
             raise ValueError(
@@ -1226,7 +1326,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         own_offset, _ = rank_shard(lane, island)
 
         if transport == "ce_local":
-            for step in range(4):
+            for step in range(num_islands):
                 started.record(main)
                 transport_s.wait_event(started)
                 if shard_bytes:
@@ -1234,7 +1334,9 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                         src_addr = input_address
                         dst_off = own_offset
                     else:
-                        root = island ^ distances[lane][step - 1]
+                        root = _island_recv_root(
+                            island, distances[lane][step - 1], num_islands
+                        )
                         dst_off, _ = rank_shard(lane, root)
                         src_addr = local_base + assembled + dst_off
                     for target in local:
@@ -1246,9 +1348,9 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                         )
                 finished.record(transport_s)
 
-                if step < 3 and shard_pairs:
+                if step < num_islands - 1 and shard_pairs:
                     distance = distances[lane][step]
-                    peer_root = island ^ distance
+                    peer_root = _island_send_root(island, distance, num_islands)
                     target = 4 * peer_root + lane
                     transfer(
                         (ptr32(input_address),),
@@ -1269,10 +1371,10 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                     copy_spans(step_copy_spans[step], int(cu_stream))
 
                 main.wait_event(finished)
-                if step < 3:
+                if step < num_islands - 1:
                     barrier()
                 else:
-                    # Step 3 only writes intra-island slots of assembled; settle them
+                    # Final step only writes intra-island slots of assembled; settle them
                     # with a 3-peer local barrier, drain the final spans into output,
                     # then retire assembled and advance SM owner epochs together.
                     barrier_local()
@@ -1283,12 +1385,12 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                     barrier()
             return
 
-        for step in range(4):
+        for step in range(num_islands):
             started.record(main)
             transport_s.wait_event(started)
-            if step < 3:
+            if step < num_islands - 1:
                 distance = distances[lane][step]
-                peer_root = island ^ distance
+                peer_root = _island_send_root(island, distance, num_islands)
                 target = 4 * peer_root + lane
                 dst = bases[target] + assembled + own_offset
                 if shard_bytes:
@@ -1317,7 +1419,9 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                     for target in local
                 ]
             else:
-                root = island ^ distances[lane][step - 1]
+                root = _island_recv_root(
+                    island, distances[lane][step - 1], num_islands
+                )
                 offset, count = rank_shard(lane, root)
                 src = local_base + assembled + offset
                 copies = [
@@ -1327,7 +1431,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
             sources, destinations, lengths = zip(*copies)
             transfer(sources, destinations, lengths, active_blocks, cu_stream)
             main.wait_event(finished)
-            if step < 3:
+            if step < num_islands - 1:
                 barrier()
             else:
                 barrier_local()
@@ -1343,16 +1447,23 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
 
 
 @program_cache
-def get_row_to_col_all_to_all_programs(rank, threads, device_index):
+def get_row_to_col_all_to_all_programs(rank, threads, device_index, world_size=16):
     del device_index
+    if world_size not in (12, 16):
+        raise ValueError(
+            f"island row_to_col_all_to_all requires TP12 or TP16, got TP{world_size}"
+        )
+    num_islands = world_size // 4
+    cross_peers = num_islands - 1
+    total_peers = 3 + cross_peers
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
+        (total_peers,),
+        _Rendezvous(total_peers),
         ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
+        (ptr,) * total_peers,
+        (ptr,) * total_peers,
     )
     rendezvous3 = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v2",
@@ -1361,6 +1472,18 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         ptr,
         (ptr,) * 3,
         (ptr,) * 3,
+    )
+    rendezvous_cross = (
+        rendezvous3
+        if cross_peers == 3
+        else _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v2",
+            (cross_peers,),
+            _Rendezvous(cross_peers),
+            ptr,
+            (ptr,) * cross_peers,
+            (ptr,) * cross_peers,
+        )
     )
     advance_owner = _compile(
         "comm.pcie.hybrid.advance_owner_epoch",
@@ -1371,9 +1494,9 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         Int32(1),
     )
     pack_local = _compile(
-        "comm.pcie.hybrid.a2a_pack_local_push",
-        (threads,),
-        _A2APackLocalPush(threads),
+        "comm.pcie.hybrid.a2a_pack_local_push_v2",
+        (threads, num_islands),
+        _A2APackLocalPush(threads, num_islands),
         ptr,
         (ptr,) * 4,
         Int64(1),
@@ -1382,9 +1505,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         Int32(1),
     )
     island, lane = divmod(rank, 4)
-    distances = tuple(
-        tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
-    )
+    distances = _island_distances(num_islands)
 
     def run(
         link,
@@ -1437,19 +1558,21 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
             timing_calls,
             rendezvous,
             rendezvous3,
+            world_size=world_size,
+            rendezvous_cross=rendezvous_cross,
         )
         if st <= 0 or c_elems <= 0 or c_elems % 2 != 0:
             raise ValueError(
                 f"island row_to_col_all_to_all requires positive st and even c, got ({st}, {c_elems})"
             )
         c_words = c_elems // 2
-        total_bytes = st * 16 * c_words * 4
+        total_bytes = st * world_size * c_words * 4
         hop2_delta = 2 * quarter_bytes
         if total_bytes > hop2_delta:
             raise ValueError(
                 "island row_to_col_all_to_all payload exceeds half of assembled slab"
             )
-        chunk_bytes = total_bytes // 4
+        chunk_bytes = total_bytes // num_islands
 
         # Hop 1: pack and push columns to all four lanes in our own island.
         local_dsts = tuple(
@@ -1469,8 +1592,8 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         # Hop 2: cross-island CE DMA of each pre-packed island chunk into hop2.
         started.record(main)
         transport.wait_event(started)
-        for step in range(3):
-            peer_island = island ^ distances[lane][step]
+        for step in range(cross_peers):
+            peer_island = _island_send_root(island, distances[lane][step], num_islands)
             target = 4 * peer_island + lane
             src = local_base + assembled + peer_island * chunk_bytes
             dst = bases[target] + assembled + hop2_delta + island * chunk_bytes
@@ -1489,7 +1612,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         # assembled and publish SM owner-epoch updates before returning.
         barrier_cross()
         for begin_island, count_islands in _coalesced_shard_spans(
-            [j for j in range(4) if j != island]
+            [j for j in range(num_islands) if j != island]
         ):
             offset = begin_island * chunk_bytes
             link.ipc.cudaMemcpyAsync(
@@ -1501,6 +1624,9 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
         barrier()
 
-    return attach_programs(
-        PacketPrograms(run), advance_owner, pack_local, rendezvous, rendezvous3
+    attached = (
+        (advance_owner, pack_local, rendezvous, rendezvous3)
+        if rendezvous_cross is rendezvous3
+        else (advance_owner, pack_local, rendezvous, rendezvous3, rendezvous_cross)
     )
+    return attach_programs(PacketPrograms(run), *attached)

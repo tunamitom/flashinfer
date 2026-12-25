@@ -572,7 +572,12 @@ def compile_owner_surface(query_payload, ordinal):
             if call.get("cross_island_dma", False):
                 from ._island_copy import get_packet_programs
 
-                return get_packet_programs(query.rank, call["threads"], ordinal)
+                return get_packet_programs(
+                    query.rank,
+                    call["threads"],
+                    ordinal,
+                    world_size=query.world_size,
+                )
             return get_island_rs_launcher(
                 query.world_size,
                 query.rank,
@@ -591,6 +596,7 @@ def compile_owner_surface(query_payload, ordinal):
                 call["threads"],
                 ordinal,
                 transport=call.get("transport", "sm_local"),
+                world_size=query.world_size,
             )
         if query.surface == "PCIeIslandRSAllReduce.all_gather":
             from ._island_copy import get_all_gather_programs
@@ -600,12 +606,16 @@ def compile_owner_surface(query_payload, ordinal):
                 call["threads"],
                 ordinal,
                 transport=call.get("transport", "sm_local"),
+                world_size=query.world_size,
             )
         if query.surface == "PCIeIslandRSAllReduce.row_to_col_all_to_all":
             from ._island_copy import get_row_to_col_all_to_all_programs
 
             return get_row_to_col_all_to_all_programs(
-                query.rank, call["threads"], ordinal
+                query.rank,
+                call["threads"],
+                ordinal,
+                world_size=query.world_size,
             )
     raise ValueError(f"unsupported PCIe owner surface {query.surface!r}")
 

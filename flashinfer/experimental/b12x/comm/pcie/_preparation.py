@@ -70,6 +70,10 @@ def _selected_gather_query(query, transport, thread_counts):
         or (
             query.world_size not in (8, 16)
             and not (
+                query.world_size == 12
+                and transport in ("selected_ring", "selected_phased_barrier")
+            )
+            and not (
                 query.world_size == 4
                 and transport
                 in (
@@ -98,7 +102,7 @@ def _selected_gather_query(query, transport, thread_counts):
                 or (transport == "selected_switch_push" and query.world_size == 4)
                 or (
                     transport == "selected_ring"
-                    and query.world_size == 16
+                    and query.world_size in (12, 16)
                     and payload_bytes >= 65536
                 )
             )
@@ -175,7 +179,7 @@ def plan(
                     elems % 32 != 0 or elems > int(qcap) * 2
                 ):
                     continue
-                if name == "island_allpush_rsag" and elems % 128 != 0:
+                if name == "island_allpush_rsag" and elems % (query.world_size * 8) != 0:
                     continue
                 alternatives[name] = (
                     replace(
@@ -235,7 +239,7 @@ def plan(
 
     if query.surface.endswith(".all_gather_heads") and (
         query.call.get("gather_transport") in GATHER_MODES
-        or (query.world_size == 16 and isinstance(override, PcieConfig))
+        or (query.world_size in (12, 16) and isinstance(override, PcieConfig))
     ):
         return _provider(query.surface).plan(
             query, runtime=runtime, invocation=invocation, override=override
@@ -244,7 +248,10 @@ def plan(
         runtime is not None
         and (
             query.world_size <= 8
-            or (query.world_size == 16 and query.surface.endswith(".all_gather_heads"))
+            or (
+                query.world_size in (12, 16)
+                and query.surface.endswith(".all_gather_heads")
+            )
         )
         and query.surface.startswith(("DcpAllToAll.", "DcpAllToAllPool."))
         and query.surface.endswith((".lse_reduce_scatter", ".all_gather_heads"))

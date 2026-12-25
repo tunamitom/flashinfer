@@ -47,16 +47,17 @@ def _lr4_flag(signal, sender, block, slot, word_off: cutlass.Constexpr):
 def _run_lane_ring4_sw4_tp16(
     op, source, output, stages, signals, rows, stride, block, tid
 ):
-    """4-hop TP16 All-Gather with flat per-sender staging and XOR intra-switch order.
+    """3-hop (TP12) or 4-hop (TP16) lane-ring x switch-4 All-Gather.
 
     Uses isolated _FLAG_STRIDE word offsets (+4, +5, +6, +7) on graph-epoch parity slot
     with monotonic tag = generation + 1, making it 100% safe alongside RingGather and
     RecursiveGather on the same DcpAllToAll channel across unbounded CUDA Graph replays.
     """
+    num_islands = op._world_size // 4
     island = op._rank // 4
     lane = op._rank % 4
-    next_x = ((island + 1) % 4) * 4 + lane
-    prev_x = ((island - 1) % 4) * 4 + lane
+    next_x = ((island + 1) % num_islands) * 4 + lane
+    prev_x = ((island - 1) % num_islands) * 4 + lane
     lpeers = tuple(island * 4 + (lane ^ s) for s in (1, 2, 3))
 
     generation = ld_relaxed_gpu_u32(
@@ -93,7 +94,9 @@ def _run_lane_ring4_sw4_tp16(
         pack = idx - row * packs
         off = Int64(idx) * Int64(4)
         words = ld_global_v4_u32((source + off).toint())
-        out_p = (Int64(row) * Int64(16) + Int64(op._rank)) * Int64(packs) + Int64(pack)
+        out_p = (
+            Int64(row) * Int64(op._world_size) + Int64(op._rank)
+        ) * Int64(packs) + Int64(pack)
         st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
         st_global_v4_u32((nx_base + off).toint(), *words)
         st_global_v4_u32((l0_base + off).toint(), *words)
@@ -108,8 +111,8 @@ def _run_lane_ring4_sw4_tp16(
             _lr4_flag(signals[next_x], op._rank, block, slot, 4), tag
         )
 
-    for hop in cutlass.range_constexpr(3):
-        recv_island = (island - hop - 1) % 4
+    for hop in cutlass.range_constexpr(num_islands - 1):
+        recv_island = (island - hop - 1) % num_islands
         recv_rank = recv_island * 4 + lane
         orig_slot = recv_rank if recv_rank < op._rank else recv_rank - 1
         if Int32(tid) == Int32(0):
@@ -134,18 +137,18 @@ def _run_lane_ring4_sw4_tp16(
             pack = idx - row * packs
             off = Int64(idx) * Int64(4)
             words = ld_global_cg_v4_u32((in_base + off).toint())
-            out_p = (Int64(row) * Int64(16) + Int64(recv_rank)) * Int64(packs) + Int64(
-                pack
-            )
+            out_p = (
+                Int64(row) * Int64(op._world_size) + Int64(recv_rank)
+            ) * Int64(packs) + Int64(pack)
             st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
-            if cutlass.const_expr(hop < 2):
+            if cutlass.const_expr(hop < num_islands - 2):
                 st_global_v4_u32((h_nx + off).toint(), *words)
             st_global_v4_u32((h_l0 + off).toint(), *words)
             st_global_v4_u32((h_l1 + off).toint(), *words)
             st_global_v4_u32((h_l2 + off).toint(), *words)
             idx += step
 
-        if cutlass.const_expr(hop < 2):
+        if cutlass.const_expr(hop < num_islands - 2):
             cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
                 _threadfence_sys()
@@ -169,7 +172,7 @@ def _run_lane_ring4_sw4_tp16(
 
     for p_i in cutlass.range_constexpr(3):
         pl = lpeers[p_i] % 4
-        for isl in cutlass.range_constexpr(4):
+        for isl in cutlass.range_constexpr(num_islands):
             src_r = isl * 4 + pl
             s_slot = src_r if src_r < op._rank else src_r - 1
             in_base = local_stage + Int64(s_slot) * total64 * Int64(4)
@@ -178,9 +181,9 @@ def _run_lane_ring4_sw4_tp16(
                 row = idx // packs
                 pack = idx - row * packs
                 words = ld_global_cg_v4_u32((in_base + Int64(idx) * Int64(4)).toint())
-                out_p = (Int64(row) * Int64(16) + Int64(src_r)) * Int64(packs) + Int64(
-                    pack
-                )
+                out_p = (
+                    Int64(row) * Int64(op._world_size) + Int64(src_r)
+                ) * Int64(packs) + Int64(pack)
                 st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
                 idx += step
 
