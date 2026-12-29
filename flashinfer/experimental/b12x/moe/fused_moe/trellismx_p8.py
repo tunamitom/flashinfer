@@ -1543,13 +1543,13 @@ def _check_activation(
             lim is not None and math.isfinite(float(lim)) and float(lim) >= 0.0
         )
         _require(
-            activation.nonlinearity in ("silu", "gated_relu2")
+            activation.nonlinearity in ("silu", "situ", "gated_relu2")
             and valid_limit
             and not activation.swiglu_clamp_after_silu
             and activation.swiglu_alpha in (None, 1.0)
             and activation.swiglu_beta in (None, 0.0)
             and activation.io_dtype == torch.bfloat16,
-            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/gated_relu2 plans with finite "
+            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/situ/gated_relu2 plans with finite "
             f"swiglu_limit >= 0.0; the bundle declares {activation}",
         )
         return

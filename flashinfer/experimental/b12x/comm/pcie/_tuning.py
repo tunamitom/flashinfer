@@ -31,7 +31,7 @@ SURFACES = {
     "OneshotAllReduce.all_reduce_fused_add": (2, 3, 4, 6, 8, 10),
     "OneshotAllReducePool.all_reduce": (2, 3, 4, 6, 8, 10),
     "OneshotAllReducePool.all_reduce_fused_add_rms_norm": (2, 3, 4, 6, 8, 10),
-    "DmaAllReduce.all_reduce": (2, 3, 4, 6, 8, 10, 16),
+    "DmaAllReduce.all_reduce": (2, 3, 4, 6, 8, 10, 12, 16),
     "PCIeTwoShotBF16.all_reduce": (2, 3, 4, 6, 8, 10),
     "PCIeTwoShotBF16.reduce_scatter": (2, 3, 4, 6, 8, 10),
     "PCIeTwoShotBF16.all_gather": (2, 3, 4, 6, 8, 10),
@@ -40,24 +40,24 @@ SURFACES = {
     "DcpAllToAll.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_varlen": (2, 4),
     "DcpAllToAll.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
-    "DcpAllToAll.all_gather_pair": (2, 4, 8, 16),
-    "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 16),
-    "DcpAllToAll.kimi_topk16": (2, 4, 8, 16),
+    "DcpAllToAll.all_gather_pair": (2, 4, 8, 12, 16),
+    "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 12, 16),
+    "DcpAllToAll.kimi_topk16": (2, 4, 8, 12, 16),
     "DcpAllToAllPool.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAllPool.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
-    "DcpAllToAllPool.all_gather_pair": (2, 4, 8, 16),
-    "DcpAllToAllPool.all_gather_pair_kimi_topk": (2, 4, 8, 16),
-    "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
-    "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 16),
-    "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 16),
-    "DcpKvGather.gather": (2, 3, 4, 6, 8, 16),
-    "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 16),
+    "DcpAllToAllPool.all_gather_pair": (2, 4, 8, 12, 16),
+    "DcpAllToAllPool.all_gather_pair_kimi_topk": (2, 4, 8, 12, 16),
+    "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 12, 16),
+    "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 12, 16),
+    "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 12, 16),
+    "DcpKvGather.gather": (2, 3, 4, 6, 8, 12, 16),
+    "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 12, 16),
     "VocabParallelArgmax.fused_add_argmax": (8, 12, 16),
     "PCIeHierarchicalAllReduce.all_reduce": (9, 10, 12, 16),
-    "PCIeIslandRSAllReduce.all_reduce": (16,),
-    "PCIeIslandRSAllReduce.reduce_scatter": (16,),
-    "PCIeIslandRSAllReduce.all_gather": (16,),
-    "PCIeIslandRSAllReduce.row_to_col_all_to_all": (16,),
+    "PCIeIslandRSAllReduce.all_reduce": (12, 16),
+    "PCIeIslandRSAllReduce.reduce_scatter": (12, 16),
+    "PCIeIslandRSAllReduce.all_gather": (12, 16),
+    "PCIeIslandRSAllReduce.row_to_col_all_to_all": (12, 16),
     "kimi_topk16": (1,),
 }
 
@@ -245,21 +245,26 @@ def _validate_query(query: PcieQuery, device) -> None:
         ):
             raise ValueError("batched paired loads require disjoint multi-CTA rows")
     if query.surface.endswith(".all_gather_pair_kimi_topk"):
-        expected_qhd = (
-            (3584 * 2 + 896 * 4) // query.world_size
-            if query.world_size in (8, 16)
-            else -1
-        )
+        if query.world_size in (8, 16):
+            expected_qhd = (3584 * 2 + 896 * 4) // query.world_size
+            min_rows = 2
+        elif query.world_size == 12:
+            expected_qhd = 320 * 2 + 80 * 4
+            min_rows = 1
+        else:
+            expected_qhd = -1
+            min_rows = 2
+        max_rows = 128 if query.world_size == 12 else 64
         if "rows" in query.call and (
             type(query.call["rows"]) is not int
-            or not 2 <= query.call["rows"] <= 64
-            or query.world_size not in (8, 16)
+            or not min_rows <= query.call["rows"] <= max_rows
+            or query.world_size not in (8, 12, 16)
             or query.setup.get("max_batch_size", 0) < query.call["rows"]
             or query.setup.get("query_head_dim") != expected_qhd
             or query.call.get("route_transport") not in ("separate", "row")
         ):
             raise ValueError(
-                "multi-row Kimi expert selection requires an 8- or 16-rank route channel"
+                "multi-row Kimi expert selection requires an 8-, 12-, or 16-rank route channel"
             )
         for field in ("row_blocks", "load_batch"):
             value = query.call.get(field, 1)

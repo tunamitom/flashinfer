@@ -94,12 +94,12 @@ def validate_query(query):
         transport, call["block_limit"], call["submode"], call["active_blocks"]
     )
     if transport == "selected_ring" and (
-        query.world_size not in (4, 8, 16)
+        query.world_size not in (4, 8, 12, 16)
         or call["threads"] not in (128, 512)
-        or (query.world_size != 16 and call["block_limit"] != 8)
+        or (query.world_size not in (12, 16) and call["block_limit"] != 8)
     ):
         raise ValueError(
-            "ring gather requires DCP4/8/16 with 128 or 512 threads per CTA (16 CTAs on DCP16 only)"
+            "ring gather requires DCP4/8/12/16 with 128 or 512 threads per CTA (16 CTAs on DCP12/16 only)"
         )
     if transport == "selected_switch_push" and (
         query.world_size != 4 or call["threads"] not in (128, 256, 512)

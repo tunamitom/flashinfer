@@ -207,7 +207,23 @@ def _write_fake(
     v_scale: torch.Tensor | None,
     dummy_scale: torch.Tensor | None,
 ) -> None:
-    from ._preparation import validate_static_operands
+    from ._preparation import _check_autograd_contract, validate_static_operands
+
+    if isinstance(plan_handle, torch.SymInt) and not plan_handle.node.has_hint():
+        _check_autograd_contract(
+            mutable=(("k_cache", k_cache), ("v_cache", v_cache)),
+            read_only=(
+                ("key", key),
+                ("value", value),
+                ("slot_mapping", slot_mapping),
+                ("k_scale", k_scale),
+                ("v_scale", v_scale),
+                ("dummy_scale", dummy_scale),
+            ),
+        )
+        if key.device.type not in ("cuda", "meta"):
+            raise ValueError("paged KV writes require a CUDA device")
+        return
 
     plan, device, has_fallback_dummy, fallback_dummy_requires_grad = _resolve_fake_plan(
         plan_handle, scaled=False
@@ -267,7 +283,25 @@ def _write_scaled_fake(
     v_scales: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    from ._preparation import validate_static_operands
+    from ._preparation import _check_autograd_contract, validate_static_operands
+
+    if isinstance(plan_handle, torch.SymInt) and not plan_handle.node.has_hint():
+        _check_autograd_contract(
+            mutable=(
+                ("k_cache", k_cache),
+                ("k_scales", k_scales),
+                ("v_cache", v_cache),
+                ("v_scales", v_scales),
+            ),
+            read_only=(
+                ("key", key),
+                ("value", value),
+                ("slot_mapping", slot_mapping),
+            ),
+        )
+        if key.device.type not in ("cuda", "meta"):
+            raise ValueError("paged KV writes require a CUDA device")
+        return
 
     plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True)
     validate_static_operands(

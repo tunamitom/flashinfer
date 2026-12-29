@@ -57,14 +57,14 @@ def _invalid_count(*, loc=None, ip=None):
 class RingGather(SelectedGather):
     def __init__(self, world, rank, row_words, threads, blocks, chunks):
         super().__init__(world, rank, row_words, threads, blocks, chunks, "barrier")
-        valid_blocks = (8, 16) if world == 16 else (8,)
+        valid_blocks = (8, 16) if world in (12, 16) else (8,)
         if (
-            world not in (2, 4, 8, 16)
+            world not in (2, 4, 8, 12, 16)
             or threads not in (128, 512)
             or blocks not in valid_blocks
         ):
             raise ValueError(
-                "ring gather requires DCP2/4/8/16 with 8 (or 16 on DCP16) 128- or 512-thread CTAs"
+                "ring gather requires DCP2/4/8/12/16 with 8 (or 16 on DCP12/16) 128- or 512-thread CTAs"
             )
         self.next = (rank + 1) % world
         self.previous = (rank - 1) % world
@@ -200,7 +200,7 @@ class RingGather(SelectedGather):
         block, _, _ = cute.arch.block_idx()
         profile = Uint32(cute.arch.load(selector, Uint32))
         if profile == Uint32(self.blocks):
-            if cutlass.const_expr(self._world_size == 16):
+            if cutlass.const_expr(self._world_size in (12, 16)):
                 _run_lane_ring4_sw4_tp16(
                     self, source, output, stages, signals, rows, stride, block, tid
                 )

@@ -99,6 +99,20 @@ def _gather(
 
 @_gather.register_fake
 def _fake(handle, peer_bases, owners, slots, counts, out):
+    if isinstance(handle, torch.SymInt) and not handle.node.has_hint():
+        _check_autograd_contract(
+            mutable=(("out", out),),
+            read_only=(
+                ("peer_bases", peer_bases),
+                ("owners", owners),
+                ("slots", slots),
+                ("counts", counts),
+            ),
+            op_name="peer record gather",
+        )
+        if torch.device(out.device).type != "cuda":
+            raise ValueError("plan and tensor device differ")
+        return None
     query, device = _resolve_fake_plan(
         handle, "comm.peer_record_gather", out.device, PeerRecordGatherQuery
     )
@@ -173,6 +187,24 @@ def _stage_interleaved_records(
 
 @_stage_interleaved_records.register_fake
 def _fake_stage(handle, peer_bases, table, end, tokens, slots, counts, out, first):
+    if isinstance(handle, torch.SymInt) and not handle.node.has_hint():
+        _check_autograd_contract(
+            mutable=(("out", out),),
+            read_only=(
+                ("peer_bases", peer_bases),
+                ("table", table),
+                ("end", end),
+                ("tokens", tokens),
+                ("slots", slots),
+                ("counts", counts),
+            ),
+            op_name="interleaved record staging",
+        )
+        if torch.device(out.device).type != "cuda":
+            raise ValueError("plan and tensor device differ")
+        if type(first) is not bool:
+            raise TypeError("first must identify the first selection slice")
+        return None
     query, device = _resolve_fake_plan(
         handle, "comm.interleaved_record_stage", out.device, InterleavedStageQuery
     )

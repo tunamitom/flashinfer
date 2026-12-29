@@ -211,7 +211,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             ),
         )
     elif surface.endswith("all_gather_pair_kimi_topk"):
-        if (down := call.get("local_down")) is not None and down.shape[0] != 1:
+        if (down := call.get("local_down")) is not None and (
+            down.shape[0] != 1 or runtime.world_size == 12
+        ):
             from .pcie_dcp_a2a import _check_four_row_route
 
             _check_four_row_route(
@@ -230,7 +232,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 check_block_limit=False,
             )
             metadata.update(
-                rows=int(down.shape[0]), route_transport="separate", threads=threads
+                rows=int(down.shape[0]),
+                route_transport="row" if runtime.world_size == 12 else "separate",
+                threads=threads,
             )
         else:
             metadata["threads"] = 512
@@ -344,7 +348,7 @@ def compile_dcp_surface(query_payload, ordinal):
                 for slot in (False, True)
             }
         if surface.endswith("all_gather_pair_kimi_topk"):
-            if (rows := int(call.get("rows", 1))) > 1:
+            if (rows := int(call.get("rows", 1))) > 1 or query.world_size == 12:
                 from ._kimi_route_cute import compile_four_row_route
 
                 return {

@@ -71,7 +71,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 13
+BVT33_COMPILE_VERSION = 16
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -105,6 +105,7 @@ class Bvt33ProgramSpec:
     m16_w2_max_regs: int = 80
     regime0_max_r: int = 48
     regime1_max_m: int = 1024
+    m16_w1_8w_min_m: int = 16
     m16_w1_4w_min_m: int = 32
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
@@ -120,11 +121,14 @@ class Bvt33ProgramSpec:
 class Bvt33CompiledPrograms:
     prep_a: object
     route_grp_16: object
+    route_grp_16_zero: object
     route_grp_128: object
     dec_w1_n8: object
     dec_w1_n16: object
     dec_w2_64: object
+    dec_w2_64_nozero: object
     dec_w2_32: object
+    dec_w2_32_nozero: object
     m16_w1_8w: object
     m16_w1_4w: object
     m16_w2: object
@@ -212,6 +216,20 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 tile_m_shift=4,
+                zero_invalid_routes=False,
+                route_is_fp16=True,
+                use_pdl=use_pdl,
+            ),
+            9,
+            1,
+        )
+        route_grp_16_zero = _c(
+            "route_grp_16_zero",
+            Bvt32RouteGroupKernel(
+                experts=experts,
+                topk=topk,
+                hidden=hidden,
+                tile_m_shift=4,
                 zero_invalid_routes=True,
                 route_is_fp16=True,
                 use_pdl=use_pdl,
@@ -270,6 +288,26 @@ def _compile_bvt33_bundle(
                 sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                zero_invalid=True,
+            ),
+            8,
+            2,
+        )
+        dec_w2_64_nozero = _c(
+            "dec_w2_64_nozero",
+            Bvt33DecW2FusedH128Kernel(
+                experts=experts,
+                hidden=hidden,
+                inter=intermediate,
+                n_tile=64,
+                out_is_fp16=True,
+                apply_h128=apply_h128_mid,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
+                use_noalloc=use_noalloc,
+                use_pdl=use_pdl,
+                zero_invalid=False,
             ),
             8,
             2,
@@ -288,6 +326,26 @@ def _compile_bvt33_bundle(
                 sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                zero_invalid=True,
+            ),
+            8,
+            2,
+        )
+        dec_w2_32_nozero = _c(
+            "dec_w2_32_nozero",
+            Bvt33DecW2FusedH128Kernel(
+                experts=experts,
+                hidden=hidden,
+                inter=intermediate,
+                n_tile=32,
+                out_is_fp16=True,
+                apply_h128=apply_h128_mid,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
+                use_noalloc=use_noalloc,
+                use_pdl=use_pdl,
+                zero_invalid=False,
             ),
             8,
             2,
@@ -374,10 +432,13 @@ def _compile_bvt33_bundle(
         progs = [
             prep_a,
             route_grp_16,
+            route_grp_16_zero,
             dec_w1_n8,
             dec_w1_n16,
             dec_w2_64,
+            dec_w2_64_nozero,
             dec_w2_32,
+            dec_w2_32_nozero,
             m16_w1_8w,
             m16_w1_4w,
             m16_w2,
@@ -470,11 +531,14 @@ def _compile_bvt33_bundle(
     bundle = Bvt33CompiledPrograms(
         prep_a=prep_a,
         route_grp_16=route_grp_16,
+        route_grp_16_zero=route_grp_16_zero,
         route_grp_128=route_grp_128,
         dec_w1_n8=dec_w1_n8,
         dec_w1_n16=dec_w1_n16,
         dec_w2_64=dec_w2_64,
+        dec_w2_64_nozero=dec_w2_64_nozero,
         dec_w2_32=dec_w2_32,
+        dec_w2_32_nozero=dec_w2_32_nozero,
         m16_w1_8w=m16_w1_8w,
         m16_w1_4w=m16_w1_4w,
         m16_w2=m16_w2,
@@ -525,7 +589,7 @@ def _bvt33_scratch_layout(
     M = max(1, int(tokens))
     R = M * topk
     max_tiles = E + R
-    r_dec = min(R, 128)
+    r_dec = min(R, 512)
     offsets: dict[str, tuple[int, int]] = {}
     cur = 0
 
@@ -618,6 +682,7 @@ class Bvt33Pair8kNativeTPMoE:
         m16_w2_max_regs: int = 80,
         regime0_max_r: int = 48,
         regime1_max_m: int = 1024,
+        m16_w1_8w_min_m: int = 16,
         m16_w1_4w_min_m: int = 32,
         deterministic_prefill: bool = False,
     ):
@@ -696,11 +761,12 @@ class Bvt33Pair8kNativeTPMoE:
         self.m16_w2_ctas_per_sm = int(m16_w2_ctas_per_sm)
         self.m16_w2_max_regs = int(m16_w2_max_regs)
         self.regime0_max_r = int(regime0_max_r)
-        if not (0 <= self.regime0_max_r <= 128):
+        if not (0 <= self.regime0_max_r <= 512):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 0 <= regime0_max_r <= 128, got {self.regime0_max_r}"
+                f"Bvt33Pair8kNativeTPMoE requires 0 <= regime0_max_r <= 512, got {self.regime0_max_r}"
             )
         self.regime1_max_m = int(regime1_max_m)
+        self.m16_w1_8w_min_m = int(m16_w1_8w_min_m)
         self.m16_w1_4w_min_m = int(m16_w1_4w_min_m)
         self.deterministic_prefill = bool(deterministic_prefill)
         self.apply_h128_in = bool(int(metadata.get("apply_h128_in", "1")))
@@ -889,6 +955,7 @@ class Bvt33Pair8kNativeTPMoE:
             m16_w2_max_regs=self.m16_w2_max_regs,
             regime0_max_r=self.regime0_max_r,
             regime1_max_m=self.regime1_max_m,
+            m16_w1_8w_min_m=self.m16_w1_8w_min_m,
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
         )
 
@@ -1022,9 +1089,9 @@ class Bvt33Pair8kNativeTPMoE:
                 regime = 2
         if regime not in (0, 1, 2):
             raise ValueError(f"Invalid Bvt33 regime={regime}; expected 0, 1, or 2")
-        if regime == 0 and R > 128:
+        if regime == 0 and R > 512:
             raise ValueError(
-                f"Bvt33 Regime 0 scratch (d_act_raw) supports R <= 128; got R={R} (M={M}, topk={self.topk})"
+                f"Bvt33 Regime 0 scratch (d_act_raw) supports R <= 512; got R={R} (M={M}, topk={self.topk})"
             )
         if regime == 2 and per_route_out:
             raise ValueError(
@@ -1137,9 +1204,11 @@ class Bvt33Pair8kNativeTPMoE:
                     )
 
                 n64_tiles = self.hidden // 64
-                if force_dec_n_rep <= 0 and R <= 8:
-                    # M=1 (R=8): n_tile=32 gives 1,280 CTAs <= 1,504 (8 CTAs/SM -> 1 full wave)
-                    progs.dec_w2_32(
+                w2_32 = progs.dec_w2_32 if per_route_out else progs.dec_w2_32_nozero
+                w2_64 = progs.dec_w2_64 if per_route_out else progs.dec_w2_64_nozero
+                if force_dec_n_rep <= 0 and R <= 16:
+                    # M=1 (R<=16): n_tile=32 maximizes CTA occupancy across SM120 SMs (especially under EP)
+                    w2_32(
                         p_w2c,
                         p_w2o,
                         p_w2r,
@@ -1153,12 +1222,13 @@ class Bvt33Pair8kNativeTPMoE:
                         stream,
                     )
                 else:
+                    # Under high-R EP-sparse Regime 0 (R>48), rep=1 avoids under-occupying SMs when most slots are -1.
                     rep_w2 = (
                         int(force_dec_n_rep)
                         if force_dec_n_rep > 0
-                        else _pick_n_rep(n64_tiles, R, eff_sms * 6)
+                        else (1 if R > 48 else _pick_n_rep(n64_tiles, R, eff_sms * 6))
                     )
-                    progs.dec_w2_64(
+                    w2_64(
                         p_w2c,
                         p_w2o,
                         p_w2r,
@@ -1180,7 +1250,8 @@ class Bvt33Pair8kNativeTPMoE:
                     _ptr(v("d_meta")),
                 )
                 p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
-                progs.route_grp_16(
+                rg16 = progs.route_grp_16_zero if per_route_out else progs.route_grp_16
+                rg16(
                     p_ids,
                     p_w1r,
                     p_stok,
@@ -1193,9 +1264,10 @@ class Bvt33Pair8kNativeTPMoE:
                     Int32(M),
                     stream,
                 )
-                # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
+                # Empirically optimal GB202 schedule: 8W beats 4W on M in [m16_w1_8w_min_m, m16_w1_4w_min_m); 4W wins elsewhere
                 use_4w = (force_m16_w1 == "4w") or (
-                    force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m)
+                    force_m16_w1 == ""
+                    and (M < self.m16_w1_8w_min_m or M >= self.m16_w1_4w_min_m)
                 )
                 if use_4w:
                     progs.m16_w1_4w(

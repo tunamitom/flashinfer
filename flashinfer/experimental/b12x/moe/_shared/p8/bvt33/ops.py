@@ -955,9 +955,57 @@ def b3_swiglu_uncapped(g: Float32, u: Float32, *, loc=None, ip=None) -> Float32:
     return b3_silu_uncapped(g, loc=loc, ip=ip) * Float32(u)
 
 
+@dsl_user_op
+def b3_tanh_f32(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Native SM120 FP32 tanh via tanh.approx.f32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "tanh.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b3_sigmoid_f32(x: Float32, *, loc=None, ip=None) -> Float32:
+    """FP32 sigmoid: 1 / (1 + exp(-x)) via fast ex2.approx.f32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .f32 %neg, %e, %den;\n\t"
+            "mul.f32 %neg, $1, 0fBFB8AA3B;\n\t"
+            "ex2.approx.f32 %e, %neg;\n\t"
+            "add.f32 %den, %e, 0f3F800000;\n\t"
+            "div.approx.f32 $0, 0f3F800000, %den;\n\t"
+            "}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
-def b3_act_up(u: Float32, clamp_scale: cutlass.Constexpr[float]) -> Float32:
-    """Apply symmetric up-projection clamp when clamp_scale > 0.0."""
+def b3_act_up(
+    u: Float32,
+    clamp_scale: cutlass.Constexpr[float],
+    activation: cutlass.Constexpr[str] = "silu",
+) -> Float32:
+    """Apply up-projection nonlinearity/clamp (situ: 25*tanh(u/25); others: optional clamp)."""
+    if cutlass.const_expr(str(activation) == "situ"):
+        return Float32(25.0) * b3_tanh_f32(u * Float32(0.04))
     lim = float(clamp_scale)
     if cutlass.const_expr(lim <= 0.0):
         return u
@@ -975,7 +1023,9 @@ def b3_act_gate(
     activation: cutlass.Constexpr[str],
     clamp_scale: cutlass.Constexpr[float],
 ) -> Float32:
-    """Apply gate nonlinearity (silu or gated_relu2) with optional upper clamp before activation."""
+    """Apply gate nonlinearity (silu, situ, or gated_relu2) with optional upper clamp."""
+    if cutlass.const_expr(str(activation) == "situ"):
+        return Float32(4.0) * b3_tanh_f32(g * Float32(0.25)) * b3_sigmoid_f32(g)
     lim = float(clamp_scale)
     if cutlass.const_expr(str(activation) == "silu"):
         if cutlass.const_expr(lim <= 0.0):
@@ -1012,7 +1062,7 @@ def b3_act_gated(
         return b3_swiglu_cap10(g, u)
     if cutlass.const_expr(str(activation) == "silu" and lim <= 0.0):
         return b3_swiglu_uncapped(g, u)
-    return b3_act_gate(g, activation, clamp_scale) * b3_act_up(u, clamp_scale)
+    return b3_act_gate(g, activation, clamp_scale) * b3_act_up(u, clamp_scale, activation)
 
 
 @cute.jit

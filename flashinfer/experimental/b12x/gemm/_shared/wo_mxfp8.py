@@ -2630,7 +2630,7 @@ def quantize_mxfp8_rows_torch(
     grouped_f32 = grouped.to(torch.float32)
     blocked = grouped_f32.reshape(num_groups, m, chunks, MXFP8_SCALE_VEC_SIZE)
     max_abs = blocked.abs().amax(dim=-1)
-    if allocate is None:
+    if allocate is None or not retain_scale_rows:
         scale_u8 = _scale_u8_from_max_abs(max_abs)
         scale_rows = scale_u8.view(torch.float8_e8m0fnu)
     else:

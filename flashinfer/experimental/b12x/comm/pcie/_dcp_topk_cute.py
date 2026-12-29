@@ -451,7 +451,7 @@ class _TopKOwnerStageLaunch:
                                 runtime_output_offset,
                             )
                     runtime_pack += Int64(self._threads)
-                if cutlass.const_expr(self._world_size == 16):
+                if cutlass.const_expr(self._world_size >= 12):
                     if (Int64(rows) > owner_rows) & (
                         Int64(runtime_destination) * owner_rows < Int64(rows)
                     ):

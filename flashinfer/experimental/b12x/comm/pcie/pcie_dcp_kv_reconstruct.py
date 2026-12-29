@@ -58,7 +58,7 @@ from .pcie_oneshot import (
 )
 
 
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 16)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 12, 16)
 DEFAULT_MAX_SHARD_BYTES = 8 << 20  # 8 MiB/peer slot (455 sp @ 18,432 B r=2 KV)
 DEFAULT_THREADS = 256
 DEFAULT_BLOCK_LIMIT = 128

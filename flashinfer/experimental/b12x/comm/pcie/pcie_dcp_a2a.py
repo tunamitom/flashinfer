@@ -130,19 +130,28 @@ def _check_four_row_route(runtime, down, router, bias, latent, logits, weights, 
     """Check the seven live operands of the prepared multi-row expert route."""
     rows = int(down.shape[0]) if down is not None and down.ndim == 2 else 0
     world = runtime.world_size
-    expected_qhd = (3584 * 2 + 896 * 4) // world if world in (8, 16) else -1
+    if world in (8, 16):
+        down_w, router_w = 3584 // world, 896 // world
+        min_rows = 2
+    elif world == 12:
+        down_w, router_w = 320, 80
+        min_rows = 1
+    else:
+        down_w, router_w, min_rows = -1, -1, 2
+    expected_qhd = down_w * 2 + router_w * 4 if down_w > 0 else -1
+    max_rows = 128 if world == 12 else 64
     if (
-        world not in (8, 16)
-        or not 2 <= rows <= 64
+        world not in (8, 12, 16)
+        or not min_rows <= rows <= max_rows
         or runtime.max_batch_size < rows
         or runtime.query_head_dim != expected_qhd
     ):
         raise ValueError(
-            "multi-row Kimi expert selection requires an 8- or 16-rank route channel (2..64 rows)"
+            "multi-row Kimi expert selection requires an 8-, 12-, or 16-rank route channel"
         )
     expected = (
-        ("down", down, (rows, 3584 // world), torch.bfloat16),
-        ("router", router, (rows, 896 // world), torch.float32),
+        ("down", down, (rows, down_w), torch.bfloat16),
+        ("router", router, (rows, router_w), torch.float32),
         ("bias", bias, (896,), torch.float32),
         ("latent", latent, (rows, 3584), torch.bfloat16),
         ("logits", logits, (rows, 896), torch.float32),
@@ -1544,9 +1553,15 @@ class PCIeDCPA2A:
         ):
             if output.device != self.device or output.dtype != source.dtype:
                 raise ValueError(f"{name} output device and dtype must match input")
-            if output.shape != expected:
+            if (
+                output.ndim != 2
+                or output.shape[0] != expected[0]
+                or not (1 <= output.shape[1] <= expected[1])
+                or (int(output.shape[1]) * output.element_size()) % 16 != 0
+            ):
                 raise ValueError(
-                    f"{name} output shape must be {expected}, got {tuple(output.shape)}"
+                    f"{name} output shape must be ({expected[0]}, <= {expected[1]}) "
+                    f"with 16B-aligned row width, got {tuple(output.shape)}"
                 )
             if not output.is_contiguous():
                 raise ValueError(f"{name} output must be contiguous")
@@ -1627,6 +1642,9 @@ class PCIeDCPA2A:
                 first_row_bytes=int(local_first.shape[1]) * local_first.element_size(),
                 second_row_bytes=int(local_second.shape[1])
                 * local_second.element_size(),
+                out_first_row_bytes=int(out_first.shape[1]) * out_first.element_size(),
+                out_second_row_bytes=int(out_second.shape[1])
+                * out_second.element_size(),
                 device_slot_selection=device_slot_selection,
                 slot_delta_bytes=(self._slot_bytes if slot == 0 else -self._slot_bytes),
                 launcher=launcher,
@@ -1671,7 +1689,7 @@ class PCIeDCPA2A:
         self._check_stream()
         if self._closed:
             raise RuntimeError("PCIeDCPA2A is closed")
-        if state.query.call.get("rows", 1) > 1:
+        if state.query.call.get("rows", 1) > 1 or self.world_size == 12:
             _check_four_row_route(
                 self,
                 local_down,

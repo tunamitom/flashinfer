@@ -141,6 +141,101 @@ def _run_out_fake(
     softmax_scale,
     handle,
 ) -> None:
+    if isinstance(handle, torch.SymInt) and not handle.node.has_hint():
+        for name, tensor in (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("cu_seqlens_q", cu_q),
+            ("cu_seqlens_k", cu_k),
+            ("out", out),
+            ("scratch", scratch),
+        ):
+            require_tensor(tensor, name=name)
+        for name, tensor in (
+            ("lse", lse),
+            ("attention_sink_bias", sink),
+            ("sink_storage", sink_storage),
+            ("block_indices", block_indices),
+            ("block_offsets", block_offsets),
+        ):
+            if tensor is not None:
+                require_tensor(tensor, name=name)
+        if q.device.type != "cuda":
+            raise ValueError("varlen_attention_out requires CUDA tensors")
+        device = q.device
+        for name, tensor in (
+            ("k", k),
+            ("v", v),
+            ("cu_seqlens_q", cu_q),
+            ("cu_seqlens_k", cu_k),
+            ("out", out),
+            ("scratch", scratch),
+            ("lse", lse),
+            ("attention_sink_bias", sink),
+            ("sink_storage", sink_storage),
+            ("block_indices", block_indices),
+            ("block_offsets", block_offsets),
+        ):
+            if tensor is not None and tensor.device != device:
+                raise ValueError(f"{name} device {tensor.device} does not match {device}")
+        for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out)):
+            if tensor.ndim != 3:
+                raise ValueError(f"{name} must be rank-3, got rank {tensor.ndim}")
+        if not out.is_contiguous():
+            raise ValueError("attention output must be contiguous")
+        for name, tensor in (("cu_seqlens_q", cu_q), ("cu_seqlens_k", cu_k)):
+            if (
+                tensor.ndim != 1
+                or tensor.dtype != torch.int32
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(f"{name} must be a contiguous rank-1 int32 tensor")
+        if scratch.dtype != torch.uint8 or not scratch.is_contiguous():
+            raise ValueError("scratch must be a contiguous uint8 tensor")
+        all_tensors = (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("cu_seqlens_q", cu_q),
+            ("cu_seqlens_k", cu_k),
+            ("out", out),
+            ("lse", lse),
+            ("scratch", scratch),
+            ("attention_sink_bias", sink),
+            ("sink_storage", sink_storage),
+            ("block_indices", block_indices),
+            ("block_offsets", block_offsets),
+        )
+        writable_names = {"out", "scratch"}
+        if lse is not None:
+            writable_names.add("lse")
+        if sink_storage is not None:
+            writable_names.add("sink_storage")
+        check_autograd_and_views(
+            all_tensors,
+            writable_names=frozenset(writable_names),
+            check_inference_mutation=False,
+        )
+        require_writable_disjoint(
+            (
+                ("out", out),
+                ("lse", lse),
+                ("scratch", scratch),
+                ("sink_storage", sink_storage),
+            ),
+            (
+                ("q", q),
+                ("k", k),
+                ("v", v),
+                ("cu_seqlens_q", cu_q),
+                ("cu_seqlens_k", cu_k),
+                ("attention_sink_bias", sink),
+                ("block_indices", block_indices),
+                ("block_offsets", block_offsets),
+            ),
+        )
+        return
     if type(handle) is not int:
         raise TypeError(f"plan handle must be an integer, got {type(handle).__name__}")
     plan = plan_from_handle(handle)

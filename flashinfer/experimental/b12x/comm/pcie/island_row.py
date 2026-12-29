@@ -1572,8 +1572,9 @@ class RowReduction:
             owner="PCIe island row reduction",
         )
         lane, island = self.rank_coordinates
+        num_islands = int(getattr(owner, "world_size", 16)) // 4
         stages = tuple(owner._slab_ptrs[4 * island + i] for i in range(4))
-        across = tuple(owner._slab_ptrs[4 * i + lane] for i in range(4))
+        across = tuple(owner._slab_ptrs[4 * min(i, num_islands - 1) + lane] for i in range(4))
         return (
             *stages,
             *across,
@@ -1623,7 +1624,7 @@ def prepared_rows(plan, *, rows, width, threads):
     from .pcie_oneshot import PCIeOneshotAllReduce
     from ._tuning import pairwise_device
 
-    if plan.prepared is None or not 1 <= rows <= 64 or width not in (3584, 7168):
+    if plan.prepared is None or not 1 <= rows <= 128 or width not in (3584, 7168):
         return None
     if not pairwise_device(plan.prepared.device.identity):
         return None
@@ -1684,8 +1685,9 @@ def prepared_rows(plan, *, rows, width, threads):
         ):
             return None
     if (
-        owner.world_size != 16
-        or owner.blocks < rows
+        owner.world_size not in (12, 16)
+        or (owner.world_size == 12 and width not in (3584, 7168))
+        or owner.blocks < min(rows, 64)
         or owner.max_elements < rows * width
         or owner.quarter_capacity * 4 < rows * (width // 4) * 2
         or owner._group_timing_records is not None

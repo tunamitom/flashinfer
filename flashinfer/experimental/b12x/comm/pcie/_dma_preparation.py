@@ -78,8 +78,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         )
     world = int(runtime.world_size)
     flag_slots = int(getattr(runtime, "_flag_slots", 272))
-    if world == 16:
-        steps = 16
+    if world in (12, 16):
+        steps = int(runtime._scratch_slots)
         slab_nbytes = int(runtime._slab_nbytes)
         local_accum_nbytes = int(runtime._local_accum.nbytes)
         counter_bytes = 0

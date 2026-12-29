@@ -70,6 +70,10 @@ def _selected_gather_query(query, transport, thread_counts):
         or (
             query.world_size not in (8, 16)
             and not (
+                query.world_size == 12
+                and transport in ("selected_ring", "selected_phased_barrier")
+            )
+            and not (
                 query.world_size == 4
                 and transport
                 in (
@@ -98,7 +102,7 @@ def _selected_gather_query(query, transport, thread_counts):
                 or (transport == "selected_switch_push" and query.world_size == 4)
                 or (
                     transport == "selected_ring"
-                    and query.world_size == 16
+                    and query.world_size in (12, 16)
                     and payload_bytes >= 65536
                 )
             )
@@ -175,7 +179,7 @@ def plan(
                     elems % 32 != 0 or elems > int(qcap) * 2
                 ):
                     continue
-                if name == "island_allpush_rsag" and elems % 128 != 0:
+                if name == "island_allpush_rsag" and elems % (query.world_size * 8) != 0:
                     continue
                 alternatives[name] = (
                     replace(
@@ -202,7 +206,7 @@ def plan(
     if (
         runtime is not None
         and query.surface.endswith(".all_gather_pair_kimi_topk")
-        and query.call.get("rows", 1) > 1
+        and (query.call.get("rows", 1) > 1 or query.world_size == 12)
         and not isinstance(override, PcieConfig)
     ):
         from ._collective_tuning import plan as collective_plan
@@ -210,7 +214,12 @@ def plan(
         rows = int(query.call["rows"])
         alternatives = {
             "dcp_route_separate": (
-                replace(query, call=FrozenMapping(dict(query.call, block_limit=1))),
+                replace(
+                    query,
+                    call=FrozenMapping(
+                        dict(query.call, route_transport="separate", block_limit=1)
+                    ),
+                ),
                 runtime,
             )
         }
@@ -219,14 +228,14 @@ def plan(
                 replace(
                     query,
                     call=FrozenMapping(
-                        dict(query.call, route_transport="row", block_limit=rows)
+                        dict(query.call, route_transport="row", block_limit=min(rows, 64))
                     ),
                 ),
                 runtime,
             )
         return collective_plan(
             alternatives,
-            default="dcp_route_separate",
+            default="dcp_route_row" if (query.world_size == 12 and "dcp_route_row" in alternatives) else "dcp_route_separate",
             invocation=invocation,
             override=override,
         )
@@ -235,7 +244,7 @@ def plan(
 
     if query.surface.endswith(".all_gather_heads") and (
         query.call.get("gather_transport") in GATHER_MODES
-        or (query.world_size == 16 and isinstance(override, PcieConfig))
+        or (query.world_size in (12, 16) and isinstance(override, PcieConfig))
     ):
         return _provider(query.surface).plan(
             query, runtime=runtime, invocation=invocation, override=override
@@ -244,7 +253,10 @@ def plan(
         runtime is not None
         and (
             query.world_size <= 8
-            or (query.world_size == 16 and query.surface.endswith(".all_gather_heads"))
+            or (
+                query.world_size in (12, 16)
+                and query.surface.endswith(".all_gather_heads")
+            )
         )
         and query.surface.startswith(("DcpAllToAll.", "DcpAllToAllPool."))
         and query.surface.endswith((".lse_reduce_scatter", ".all_gather_heads"))

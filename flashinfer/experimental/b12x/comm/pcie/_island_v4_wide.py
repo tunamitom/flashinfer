@@ -73,10 +73,18 @@ from ._island_v4_mix import (
 
 
 class _IslandV4ResNorm7168WideLaunch:
-    """Fused TP16 V4 AllReduce + ResidualAdd + RMSNorm(7168) for 33 <= rows <= 64."""
+    """Fused TP12/TP16 V4 AllReduce + ResidualAdd + RMSNorm(7168) for 33 <= rows <= 64."""
 
-    def __init__(self, rank: int, rows: int, active_blocks: int) -> None:
+    def __init__(
+        self,
+        rank: int,
+        rows: int,
+        active_blocks: int,
+        world_size: int = _MAX_WORLD_SIZE,
+    ) -> None:
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
@@ -269,9 +277,10 @@ class _IslandV4ResNorm7168WideLaunch:
                 self._ab,
                 False,
                 False,
+                self._num_islands,
             )
 
-        if bidx < Int32(max(self._ab, self._rows)):
+        if bidx < Int32(min(max(self._ab, self._rows), MAX_BLOCKS)):
             if tidx == Int32(0):
                 acnt = self_base + Int64(_LOCAL_BAR_CNT_OFFSET)
                 adone = self_base + Int64(_LOCAL_BAR_DONE_OFFSET)
@@ -285,111 +294,125 @@ class _IslandV4ResNorm7168WideLaunch:
                     obs = _load_acquire_gpu_u32(adone)
             cute.arch.barrier()
 
-        if bidx < Int32(self._rows):
-            red_addr = self_base + final_off + Int64(bidx) * Int64(7168 * 2)
-            res_addr = Int64(residual.toint()) + Int64(bidx) * res_stride * Int64(2)
-            rout_addr = Int64(res_out.toint()) + Int64(bidx) * res_out_stride * Int64(2)
-            nout_addr = Int64(norm_out.toint()) + Int64(bidx) * norm_out_stride * Int64(
-                2
-            )
-            w_addr = Int64(weight.toint())
-            ss = Float32(0.0)
-            u = cute.make_rmem_tensor((32,), Float32)
-
-            if tidx < Int32(256):
-                for seg in cutlass.range_constexpr(3):
-                    pidx = tidx + Int32(seg * 256)
-                    rd = _ld_cg_v4_u32(red_addr + Int64(pidx) * Int64(16))
-                    rs = ld_global_v4_u32(res_addr + Int64(pidx) * Int64(16))
-                    pk = []
-                    for j in cutlass.range_constexpr(4):
-                        rl, rh = unpack_bf16x2(rd[j])
-                        sl, sh = unpack_bf16x2(rs[j])
-                        p = pack_f32x2_to_bf16x2(
-                            _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
-                        )
-                        pk.append(p)
-                        ul, uh = unpack_bf16x2(p)
-                        u[seg * 8 + j * 2] = ul
-                        u[seg * 8 + j * 2 + 1] = uh
-                    st_global_v4_u32(
-                        rout_addr + Int64(pidx) * Int64(16), pk[0], pk[1], pk[2], pk[3]
+        for _rep in cutlass.range_constexpr((self._rows + MAX_BLOCKS - 1) // MAX_BLOCKS):
+            _row_i = bidx + Int32(_rep * MAX_BLOCKS)
+            if _row_i < Int32(self._rows):
+                    red_addr = self_base + final_off + Int64(_row_i) * Int64(7168 * 2)
+                    res_addr = Int64(residual.toint()) + Int64(_row_i) * res_stride * Int64(2)
+                    rout_addr = Int64(res_out.toint()) + Int64(_row_i) * res_out_stride * Int64(2)
+                    nout_addr = Int64(norm_out.toint()) + Int64(_row_i) * norm_out_stride * Int64(
+                        2
                     )
-                for k in cutlass.range_constexpr(24, 32):
-                    u[k] = Float32(0.0)
-                if tidx < Int32(128):
-                    pidx = tidx + Int32(768)
-                    rd = _ld_cg_v4_u32(red_addr + Int64(pidx) * Int64(16))
-                    rs = ld_global_v4_u32(res_addr + Int64(pidx) * Int64(16))
-                    pk = []
-                    for j in cutlass.range_constexpr(4):
-                        rl, rh = unpack_bf16x2(rd[j])
-                        sl, sh = unpack_bf16x2(rs[j])
-                        p = pack_f32x2_to_bf16x2(
-                            _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
-                        )
-                        pk.append(p)
-                        ul, uh = unpack_bf16x2(p)
-                        u[24 + j * 2] = ul
-                        u[24 + j * 2 + 1] = uh
-                    st_global_v4_u32(
-                        rout_addr + Int64(pidx) * Int64(16), pk[0], pk[1], pk[2], pk[3]
-                    )
-                ss = _pair_tree_dot_fma_f32(u, u, 32)
+                    w_addr = Int64(weight.toint())
+                    ss = Float32(0.0)
+                    u = cute.make_rmem_tensor((32,), Float32)
 
-            tot = _triton_bfly_reduce_8warps(ss, sh_red, tidx)
-            rstd = _triton_rsqrt_7168(tot, eps)
-
-            if tidx < Int32(256):
-                for seg in cutlass.range_constexpr(3):
-                    pidx = tidx + Int32(seg * 256)
-                    wt = ld_global_v4_u32(w_addr + Int64(pidx) * Int64(16))
-                    ow = []
-                    for j in cutlass.range_constexpr(4):
-                        wl, wh = unpack_bf16x2(wt[j])
-                        np = pack_f32x2_to_bf16x2(
-                            _mul_rn_f32(u[seg * 8 + j * 2], rstd),
-                            _mul_rn_f32(u[seg * 8 + j * 2 + 1], rstd),
-                        )
-                        nl, nh = unpack_bf16x2(np)
-                        ow.append(
-                            pack_f32x2_to_bf16x2(
-                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                    if tidx < Int32(256):
+                        for seg in cutlass.range_constexpr(3):
+                            pidx = tidx + Int32(seg * 256)
+                            rd = _ld_cg_v4_u32(red_addr + Int64(pidx) * Int64(16))
+                            rs = ld_global_v4_u32(res_addr + Int64(pidx) * Int64(16))
+                            pk = []
+                            for j in cutlass.range_constexpr(4):
+                                rl, rh = unpack_bf16x2(rd[j])
+                                sl, sh = unpack_bf16x2(rs[j])
+                                p = pack_f32x2_to_bf16x2(
+                                    _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
+                                )
+                                pk.append(p)
+                                ul, uh = unpack_bf16x2(p)
+                                u[seg * 8 + j * 2] = ul
+                                u[seg * 8 + j * 2 + 1] = uh
+                            st_global_v4_u32(
+                                rout_addr + Int64(pidx) * Int64(16), pk[0], pk[1], pk[2], pk[3]
                             )
-                        )
-                    st_global_v4_u32(
-                        nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
-                    )
-                if tidx < Int32(128):
-                    pidx = tidx + Int32(768)
-                    wt = ld_global_v4_u32(w_addr + Int64(pidx) * Int64(16))
-                    ow = []
-                    for j in cutlass.range_constexpr(4):
-                        wl, wh = unpack_bf16x2(wt[j])
-                        np = pack_f32x2_to_bf16x2(
-                            _mul_rn_f32(u[24 + j * 2], rstd),
-                            _mul_rn_f32(u[24 + j * 2 + 1], rstd),
-                        )
-                        nl, nh = unpack_bf16x2(np)
-                        ow.append(
-                            pack_f32x2_to_bf16x2(
-                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                        for k in cutlass.range_constexpr(24, 32):
+                            u[k] = Float32(0.0)
+                        if tidx < Int32(128):
+                            pidx = tidx + Int32(768)
+                            rd = _ld_cg_v4_u32(red_addr + Int64(pidx) * Int64(16))
+                            rs = ld_global_v4_u32(res_addr + Int64(pidx) * Int64(16))
+                            pk = []
+                            for j in cutlass.range_constexpr(4):
+                                rl, rh = unpack_bf16x2(rd[j])
+                                sl, sh = unpack_bf16x2(rs[j])
+                                p = pack_f32x2_to_bf16x2(
+                                    _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
+                                )
+                                pk.append(p)
+                                ul, uh = unpack_bf16x2(p)
+                                u[24 + j * 2] = ul
+                                u[24 + j * 2 + 1] = uh
+                            st_global_v4_u32(
+                                rout_addr + Int64(pidx) * Int64(16), pk[0], pk[1], pk[2], pk[3]
                             )
-                        )
-                    st_global_v4_u32(
-                        nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
-                    )
+                        ss = _pair_tree_dot_fma_f32(u, u, 32)
+
+                    tot = _triton_bfly_reduce_8warps(ss, sh_red, tidx)
+                    rstd = _triton_rsqrt_7168(tot, eps)
+
+                    if tidx < Int32(256):
+                        for seg in cutlass.range_constexpr(3):
+                            pidx = tidx + Int32(seg * 256)
+                            wt = ld_global_v4_u32(w_addr + Int64(pidx) * Int64(16))
+                            ow = []
+                            for j in cutlass.range_constexpr(4):
+                                wl, wh = unpack_bf16x2(wt[j])
+                                np = pack_f32x2_to_bf16x2(
+                                    _mul_rn_f32(u[seg * 8 + j * 2], rstd),
+                                    _mul_rn_f32(u[seg * 8 + j * 2 + 1], rstd),
+                                )
+                                nl, nh = unpack_bf16x2(np)
+                                ow.append(
+                                    pack_f32x2_to_bf16x2(
+                                        _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                                    )
+                                )
+                            st_global_v4_u32(
+                                nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
+                            )
+                        if tidx < Int32(128):
+                            pidx = tidx + Int32(768)
+                            wt = ld_global_v4_u32(w_addr + Int64(pidx) * Int64(16))
+                            ow = []
+                            for j in cutlass.range_constexpr(4):
+                                wl, wh = unpack_bf16x2(wt[j])
+                                np = pack_f32x2_to_bf16x2(
+                                    _mul_rn_f32(u[24 + j * 2], rstd),
+                                    _mul_rn_f32(u[24 + j * 2 + 1], rstd),
+                                )
+                                nl, nh = unpack_bf16x2(np)
+                                ow.append(
+                                    pack_f32x2_to_bf16x2(
+                                        _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                                    )
+                                )
+                            st_global_v4_u32(
+                                nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
+                            )
+                    cute.arch.barrier()
 
 
 class _IslandV4Norm3584WideLaunch:
-    """Fused TP16 V4 AllReduce + inline RMSNorm(3584 -> 224) for 33 <= rows <= 64."""
+    """Fused TP12/TP16 V4 AllReduce + inline RMSNorm(3584 -> out_cols) for 33 <= rows <= 64."""
 
-    def __init__(self, rank: int, rows: int, active_blocks: int) -> None:
+    def __init__(
+        self,
+        rank: int,
+        rows: int,
+        active_blocks: int,
+        world_size: int = _MAX_WORLD_SIZE,
+        out_cols: int = 224,
+    ) -> None:
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
         self._ab = int(active_blocks)
+        self._out_cols = int(out_cols)
+        self._out_packs = self._out_cols // 8
 
     @cute.jit
     def _sync3(
@@ -566,9 +589,10 @@ class _IslandV4Norm3584WideLaunch:
                 self._ab,
                 False,
                 False,
+                self._num_islands,
             )
 
-        if bidx < Int32(max(self._ab, self._rows)):
+        if bidx < Int32(min(max(self._ab, self._rows), MAX_BLOCKS)):
             if tidx == Int32(0):
                 acnt = self_base + Int64(_LOCAL_BAR_CNT_OFFSET)
                 adone = self_base + Int64(_LOCAL_BAR_DONE_OFFSET)
@@ -582,51 +606,64 @@ class _IslandV4Norm3584WideLaunch:
                     obs = _load_acquire_gpu_u32(adone)
             cute.arch.barrier()
 
-        if bidx < Int32(self._rows):
-            row_addr = self_base + final_off + Int64(bidx) * Int64(3584 * 2)
-            ss = Float32(0.0)
-            if tidx < Int32(256):
-                u = cute.make_rmem_tensor((16,), Float32)
-                w0 = _ld_cg_v4_u32(row_addr + Int64(tidx) * Int64(16))
-                for j in cutlass.range_constexpr(4):
-                    lo, hi = unpack_bf16x2(w0[j])
-                    u[j * 2] = lo
-                    u[j * 2 + 1] = hi
-                for k in cutlass.range_constexpr(8, 16):
-                    u[k] = Float32(0.0)
-                if tidx < Int32(192):
-                    w1 = _ld_cg_v4_u32(row_addr + Int64(tidx + Int32(256)) * Int64(16))
-                    for j in cutlass.range_constexpr(4):
-                        lo, hi = unpack_bf16x2(w1[j])
-                        u[8 + j * 2] = lo
-                        u[8 + j * 2 + 1] = hi
-                ss = _pair_tree_dot_fma_f32(u, u, 16)
-            tot = _triton_bfly_reduce_8warps(ss, sh_red, tidx)
-            rstd = _triton_rsqrt_3584(tot, eps)
-            if tidx < Int32(28):
-                begin_pack = Int32(cute.arch.load(begin_ptr, Int32)) // Int32(8)
-                col_pack = begin_pack + tidx
-                x = _ld_cg_v4_u32(row_addr + Int64(col_pack) * Int64(16))
-                wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
-                ow = []
-                for j in cutlass.range_constexpr(4):
-                    xl, xh = unpack_bf16x2(x[j])
-                    wl, wh = unpack_bf16x2(wt[j])
-                    np = pack_f32x2_to_bf16x2(
-                        _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
-                    )
-                    nl, nh = unpack_bf16x2(np)
-                    ow.append(
-                        pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
-                    )
-                st_global_v4_u32(
-                    Int64(out.toint())
-                    + (Int64(bidx) * Int64(28) + Int64(tidx)) * Int64(16),
-                    ow[0],
-                    ow[1],
-                    ow[2],
-                    ow[3],
-                )
+        for _rep in cutlass.range_constexpr((self._rows + MAX_BLOCKS - 1) // MAX_BLOCKS):
+            _row_i = bidx + Int32(_rep * MAX_BLOCKS)
+            if _row_i < Int32(self._rows):
+                    row_addr = self_base + final_off + Int64(_row_i) * Int64(3584 * 2)
+                    ss = Float32(0.0)
+                    if tidx < Int32(256):
+                        u = cute.make_rmem_tensor((16,), Float32)
+                        w0 = _ld_cg_v4_u32(row_addr + Int64(tidx) * Int64(16))
+                        for j in cutlass.range_constexpr(4):
+                            lo, hi = unpack_bf16x2(w0[j])
+                            u[j * 2] = lo
+                            u[j * 2 + 1] = hi
+                        for k in cutlass.range_constexpr(8, 16):
+                            u[k] = Float32(0.0)
+                        if tidx < Int32(192):
+                            w1 = _ld_cg_v4_u32(row_addr + Int64(tidx + Int32(256)) * Int64(16))
+                            for j in cutlass.range_constexpr(4):
+                                lo, hi = unpack_bf16x2(w1[j])
+                                u[8 + j * 2] = lo
+                                u[8 + j * 2 + 1] = hi
+                        ss = _pair_tree_dot_fma_f32(u, u, 16)
+                    tot = _triton_bfly_reduce_8warps(ss, sh_red, tidx)
+                    rstd = _triton_rsqrt_3584(tot, eps)
+                    if tidx < Int32(self._out_packs):
+                        begin_pack = Int32(cute.arch.load(begin_ptr, Int32)) // Int32(8)
+                        col_pack = begin_pack + tidx
+                        out_addr = (
+                            Int64(out.toint())
+                            + (Int64(_row_i) * Int64(self._out_packs) + Int64(tidx)) * Int64(16)
+                        )
+                        if col_pack < Int32(448):
+                            x = _ld_cg_v4_u32(row_addr + Int64(col_pack) * Int64(16))
+                            wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
+                            ow = []
+                            for j in cutlass.range_constexpr(4):
+                                xl, xh = unpack_bf16x2(x[j])
+                                wl, wh = unpack_bf16x2(wt[j])
+                                np = pack_f32x2_to_bf16x2(
+                                    _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
+                                )
+                                nl, nh = unpack_bf16x2(np)
+                                ow.append(
+                                    pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
+                                )
+                            st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
+                        else:
+                            wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
+                            ow = []
+                            for j in cutlass.range_constexpr(4):
+                                wl, wh = unpack_bf16x2(wt[j])
+                                ow.append(
+                                    pack_f32x2_to_bf16x2(
+                                        _mul_rn_f32(Float32(0.0), wl),
+                                        _mul_rn_f32(Float32(0.0), wh),
+                                    )
+                                )
+                            st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
+                    cute.arch.barrier()
 
 
 class _IslandV4Mix7168WideLaunch:
@@ -643,8 +680,11 @@ class _IslandV4Mix7168WideLaunch:
         mode: int,
         aux: bool,
         has_addend: bool,
+        world_size: int = _MAX_WORLD_SIZE,
     ):
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
@@ -865,9 +905,10 @@ class _IslandV4Mix7168WideLaunch:
                 self._ab,
                 self._has_addend,
                 False,
+                self._num_islands,
             )
 
-        if bidx < Int32(max(self._ab, self._rows)):
+        if bidx < Int32(min(max(self._ab, self._rows), MAX_BLOCKS)):
             if tidx == Int32(0):
                 acnt = self_base + Int64(_LOCAL_BAR_CNT_OFFSET)
                 adone = self_base + Int64(_LOCAL_BAR_DONE_OFFSET)
@@ -881,356 +922,362 @@ class _IslandV4Mix7168WideLaunch:
                     obs = _load_acquire_gpu_u32(adone)
             cute.arch.barrier()
 
-        if bidx < Int32(self._rows):
-            row = Int64(bidx)
-            p_addr = Int64(pref.toint()) + row * p_s * Int64(2)
-            d_addr = self_base + final_off + row * Int64(7168 * 2)
-            b_base = Int64(blocks_t.toint()) + row * br_s * Int64(2)
-            nm_addr = Int64(norm.toint())
-            o_addr = Int64(out.toint()) + row * o_s * Int64(2)
-            m_addr = Int64(mix_out.toint()) + row * m_s * Int64(2)
+        for _rep in cutlass.range_constexpr((self._rows + MAX_BLOCKS - 1) // MAX_BLOCKS):
+            _row_i = bidx + Int32(_rep * MAX_BLOCKS)
+            if _row_i < Int32(self._rows):
+                    row = Int64(_row_i)
+                    p_addr = Int64(pref.toint()) + row * p_s * Int64(2)
+                    d_addr = self_base + final_off + row * Int64(7168 * 2)
+                    b_base = Int64(blocks_t.toint()) + row * br_s * Int64(2)
+                    nm_addr = Int64(norm.toint())
+                    o_addr = Int64(out.toint()) + row * o_s * Int64(2)
+                    m_addr = Int64(mix_out.toint()) + row * m_s * Int64(2)
 
-            sw = cute.make_rmem_tensor((self._nelem,), Float32)
-            acc = cute.make_rmem_tensor((self._nelem,), Float32)
-            for k in cutlass.range_constexpr(self._nelem):
-                sw[k] = Float32(0.0)
-                acc[k] = Float32(0.0)
+                    sw = cute.make_rmem_tensor((self._nelem,), Float32)
+                    acc = cute.make_rmem_tensor((self._nelem,), Float32)
+                    for k in cutlass.range_constexpr(self._nelem):
+                        sw[k] = Float32(0.0)
+                        acc[k] = Float32(0.0)
 
-            maximum = Float32(-float("inf"))
-            total = Float32(0.0)
-            last_scores = []
-            last_sd = []
-            last_sc = []
-            num_tiles = (self._sources + self._tile) // self._tile
-            last_tile = num_tiles - 1
+                    maximum = Float32(-float("inf"))
+                    total = Float32(0.0)
+                    last_scores = []
+                    last_sd = []
+                    last_sc = []
+                    num_tiles = (self._sources + self._tile) // self._tile
+                    last_tile = num_tiles - 1
 
-            if cutlass.const_expr(self._sources > 0):
-                if tidx < Int32(self._m_threads):
-                    st_t = cute.make_tensor(score, cute.make_layout((Int64(7168),)))
-                    for seg in cutlass.range_constexpr(self._segs):
-                        pidx = tidx + Int32(seg * self._m_threads)
-                        if pidx < Int32(896):
-                            for j in cutlass.range_constexpr(8):
-                                sw[seg * 8 + j] = st_t[
-                                    Int64(pidx) * Int64(8) + Int64(j)
-                                ]
-
-                for t in cutlass.range_constexpr(last_tile):
-                    t_scores = []
-                    for kk in cutlass.range_constexpr(self._tile):
-                        src_id = t * self._tile + kk
-                        rb = cute.make_rmem_tensor((self._nelem,), Float32)
-                        for k in cutlass.range_constexpr(self._nelem):
-                            rb[k] = Float32(0.0)
+                    if cutlass.const_expr(self._sources > 0):
                         if tidx < Int32(self._m_threads):
-                            s_addr = b_base + Int64(src_id) * b_s * Int64(2)
+                            st_t = cute.make_tensor(score, cute.make_layout((Int64(7168),)))
                             for seg in cutlass.range_constexpr(self._segs):
                                 pidx = tidx + Int32(seg * self._m_threads)
                                 if pidx < Int32(896):
-                                    bw = ld_global_v4_u32(
-                                        s_addr + Int64(pidx) * Int64(16)
-                                    )
-                                    for j in cutlass.range_constexpr(4):
-                                        vl, vh = unpack_bf16x2(bw[j])
-                                        rb[seg * 8 + j * 2] = vl
-                                        rb[seg * 8 + j * 2 + 1] = vh
-                        ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
-                        sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
-                        ss, sd = _triton_bfly_reduce2_warps(
-                            ss_l, sd_l, sh_red, tidx, self._warps
-                        )
-                        sc_v = _triton_rsqrt_7168(ss, eps)
-                        t_scores.append(_mul_rn_f32(sd, sc_v))
+                                    for j in cutlass.range_constexpr(8):
+                                        sw[seg * 8 + j] = st_t[
+                                            Int64(pidx) * Int64(8) + Int64(j)
+                                        ]
 
-                    tile_max = _tree_max_f32(t_scores)
-                    peak = _max_f32(maximum, tile_max)
-                    rescale = _triton_exp_f32(_sub_rn_f32(maximum, peak))
-                    exps = [_triton_exp_f32(_sub_rn_f32(sv, peak)) for sv in t_scores]
-                    total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
-                    if tidx < Int32(self._m_threads):
-                        for seg in cutlass.range_constexpr(self._segs):
-                            pidx = tidx + Int32(seg * self._m_threads)
-                            if pidx < Int32(896):
-                                raw_v = [
-                                    cute.make_rmem_tensor((8,), Float32)
-                                    for _ in range(self._tile)
-                                ]
-                                for kk in cutlass.range_constexpr(self._tile):
-                                    src_id = t * self._tile + kk
-                                    s_addr = b_base + Int64(src_id) * b_s * Int64(2)
-                                    bw = ld_global_v4_u32(
-                                        s_addr + Int64(pidx) * Int64(16)
-                                    )
-                                    for j in cutlass.range_constexpr(4):
-                                        vl, vh = unpack_bf16x2(bw[j])
-                                        raw_v[kk][j * 2] = vl
-                                        raw_v[kk][j * 2 + 1] = vh
-                                for j in cutlass.range_constexpr(8):
-                                    p01 = _fma_rn_f32(
-                                        exps[0],
-                                        raw_v[0][j],
-                                        _mul_rn_f32(exps[1], raw_v[1][j]),
-                                    )
-                                    p23 = _fma_rn_f32(
-                                        exps[2],
-                                        raw_v[2][j],
-                                        _mul_rn_f32(exps[3], raw_v[3][j]),
-                                    )
-                                    s_tile = _add_rn_f32(p01, p23)
-                                    acc[seg * 8 + j] = _fma_rn_f32(
-                                        acc[seg * 8 + j], rescale, s_tile
-                                    )
-                    maximum = peak
-
-                for kk in cutlass.range_constexpr(self._tile):
-                    src_id = last_tile * self._tile + kk
-                    if cutlass.const_expr(src_id < self._sources):
-                        rb = cute.make_rmem_tensor((self._nelem,), Float32)
-                        for k in cutlass.range_constexpr(self._nelem):
-                            rb[k] = Float32(0.0)
-                        if tidx < Int32(self._m_threads):
-                            s_addr = b_base + Int64(src_id) * b_s * Int64(2)
-                            for seg in cutlass.range_constexpr(self._segs):
-                                pidx = tidx + Int32(seg * self._m_threads)
-                                if pidx < Int32(896):
-                                    bw = ld_global_v4_u32(
-                                        s_addr + Int64(pidx) * Int64(16)
-                                    )
-                                    for j in cutlass.range_constexpr(4):
-                                        vl, vh = unpack_bf16x2(bw[j])
-                                        rb[seg * 8 + j * 2] = vl
-                                        rb[seg * 8 + j * 2 + 1] = vh
-                        ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
-                        sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
-                        ss, sd = _triton_bfly_reduce2_warps(
-                            ss_l, sd_l, sh_red, tidx, self._warps
-                        )
-                        sc_v = _triton_rsqrt_7168(ss, eps)
-                        last_scores.append(_mul_rn_f32(sd, sc_v))
-                        last_sd.append(sd)
-                        last_sc.append(sc_v)
-                    else:
-                        last_scores.append(Float32(-float("inf")))
-                        last_sd.append(Float32(0.0))
-                        last_sc.append(Float32(0.0))
-
-            cur_f = cute.make_rmem_tensor((self._nelem,), Float32)
-            for k in cutlass.range_constexpr(self._nelem):
-                cur_f[k] = Float32(0.0)
-            if tidx < Int32(self._m_threads):
-                for seg in cutlass.range_constexpr(self._segs):
-                    pidx = tidx + Int32(seg * self._m_threads)
-                    if pidx < Int32(896):
-                        if cutlass.const_expr(self._mode == 2):
-                            pk = _ld_cg_v4_u32(d_addr + Int64(pidx) * Int64(16))
-                        elif cutlass.const_expr(self._mode == 1):
-                            pw = ld_global_v4_u32(p_addr + Int64(pidx) * Int64(16))
-                            dw = _ld_cg_v4_u32(d_addr + Int64(pidx) * Int64(16))
-                            pk = []
-                            for j in cutlass.range_constexpr(4):
-                                pl, ph = unpack_bf16x2(pw[j])
-                                dl, dh = unpack_bf16x2(dw[j])
-                                pk.append(
-                                    pack_f32x2_to_bf16x2(
-                                        _add_rn_f32(pl, dl), _add_rn_f32(ph, dh)
-                                    )
-                                )
-                        else:
-                            pk = ld_global_v4_u32(p_addr + Int64(pidx) * Int64(16))
-                        if cutlass.const_expr(self._mode != 0):
-                            st_global_v4_u32(
-                                p_addr + Int64(pidx) * Int64(16),
-                                pk[0],
-                                pk[1],
-                                pk[2],
-                                pk[3],
-                            )
-                        if cutlass.const_expr(self._write >= 0):
-                            st_global_v4_u32(
-                                b_base
-                                + Int64(self._write) * b_s * Int64(2)
-                                + Int64(pidx) * Int64(16),
-                                pk[0],
-                                pk[1],
-                                pk[2],
-                                pk[3],
-                            )
-                        for j in cutlass.range_constexpr(4):
-                            ul, uh = unpack_bf16x2(pk[j])
-                            cur_f[seg * 8 + j * 2] = ul
-                            cur_f[seg * 8 + j * 2 + 1] = uh
-
-            mixed = cute.make_rmem_tensor((self._nelem,), Float32)
-            for k in cutlass.range_constexpr(self._nelem):
-                mixed[k] = Float32(0.0)
-
-            if cutlass.const_expr(self._sources == 0):
-                for k in cutlass.range_constexpr(self._nelem):
-                    mixed[k] = cur_f[k]
-                if cutlass.const_expr(self._aux):
-                    if tidx < Int32(self._m_threads):
-                        for seg in cutlass.range_constexpr(self._segs):
-                            pidx = tidx + Int32(seg * self._m_threads)
-                            if pidx < Int32(896):
-                                pk = []
-                                for j in cutlass.range_constexpr(4):
-                                    pk.append(
-                                        pack_f32x2_to_bf16x2(
-                                            mixed[seg * 8 + j * 2],
-                                            mixed[seg * 8 + j * 2 + 1],
-                                        )
-                                    )
-                                st_global_v4_u32(
-                                    m_addr + Int64(pidx) * Int64(16),
-                                    pk[0],
-                                    pk[1],
-                                    pk[2],
-                                    pk[3],
-                                )
-            else:
-                ss_c_l = _pair_tree_dot_fma_f32(cur_f, cur_f, self._nelem)
-                sd_c_l = _pair_tree_dot_fma_f32(cur_f, sw, self._nelem)
-                ss_c, sd_c = _triton_bfly_reduce2_warps(
-                    ss_c_l, sd_c_l, sh_red, tidx, self._warps
-                )
-                sc_c = _triton_rsqrt_7168(ss_c, eps)
-                cur_slot = self._sources - last_tile * self._tile
-                last_scores[cur_slot] = _mul_rn_f32(sd_c, sc_c)
-                last_sd[cur_slot] = sd_c
-                last_sc[cur_slot] = sc_c
-
-                tile_max = _tree_max_f32(last_scores)
-                peak = _max_f32(maximum, tile_max)
-                rescale = _triton_exp_f32(_sub_rn_f32(maximum, peak))
-                neg_peak = _neg_f32(peak)
-                valid_in_last = self._sources + 1 - last_tile * self._tile
-                use_fma_score = (self._tile == 2) or (valid_in_last < 4)
-                exps = []
-                for kk in cutlass.range_constexpr(self._tile):
-                    src_id = last_tile * self._tile + kk
-                    if cutlass.const_expr(src_id > self._sources):
-                        exps.append(
-                            _triton_exp_f32(_sub_rn_f32(Float32(-float("inf")), peak))
-                        )
-                    elif cutlass.const_expr(use_fma_score):
-                        exps.append(
-                            _triton_exp_f32(
-                                _fma_rn_f32(last_sd[kk], last_sc[kk], neg_peak)
-                            )
-                        )
-                    else:
-                        exps.append(_triton_exp_f32(_sub_rn_f32(last_scores[kk], peak)))
-                total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
-
-                if tidx < Int32(self._m_threads):
-                    for seg in cutlass.range_constexpr(self._segs):
-                        pidx = tidx + Int32(seg * self._m_threads)
-                        if pidx < Int32(896):
-                            raw_v = [
-                                cute.make_rmem_tensor((8,), Float32)
-                                for _ in range(self._tile)
-                            ]
+                        for t in cutlass.range_constexpr(last_tile):
+                            t_scores = []
                             for kk in cutlass.range_constexpr(self._tile):
-                                src_id = last_tile * self._tile + kk
-                                if cutlass.const_expr(src_id > self._sources):
-                                    for j in cutlass.range_constexpr(8):
-                                        raw_v[kk][j] = Float32(0.0)
-                                elif cutlass.const_expr(src_id == self._sources):
-                                    for j in cutlass.range_constexpr(8):
-                                        raw_v[kk][j] = cur_f[seg * 8 + j]
-                                else:
+                                src_id = t * self._tile + kk
+                                rb = cute.make_rmem_tensor((self._nelem,), Float32)
+                                for k in cutlass.range_constexpr(self._nelem):
+                                    rb[k] = Float32(0.0)
+                                if tidx < Int32(self._m_threads):
                                     s_addr = b_base + Int64(src_id) * b_s * Int64(2)
-                                    bw = ld_global_v4_u32(
-                                        s_addr + Int64(pidx) * Int64(16)
-                                    )
-                                    for j in cutlass.range_constexpr(4):
-                                        vl, vh = unpack_bf16x2(bw[j])
-                                        raw_v[kk][j * 2] = vl
-                                        raw_v[kk][j * 2 + 1] = vh
-                            pk = []
-                            for j in cutlass.range_constexpr(4):
-                                s_pair = []
-                                for sub in cutlass.range_constexpr(2):
-                                    jj = j * 2 + sub
-                                    if cutlass.const_expr(self._tile == 2):
-                                        s_tile = _fma_rn_f32(
-                                            exps[0],
-                                            raw_v[0][jj],
-                                            _mul_rn_f32(exps[1], raw_v[1][jj]),
-                                        )
-                                    else:
-                                        p01 = _fma_rn_f32(
-                                            exps[0],
-                                            raw_v[0][jj],
-                                            _mul_rn_f32(exps[1], raw_v[1][jj]),
-                                        )
-                                        p23 = _fma_rn_f32(
-                                            exps[2],
-                                            raw_v[2][jj],
-                                            _mul_rn_f32(exps[3], raw_v[3][jj]),
-                                        )
-                                        s_tile = _add_rn_f32(p01, p23)
-                                    a_v = _fma_rn_f32(
-                                        acc[seg * 8 + jj], rescale, s_tile
-                                    )
-                                    s_pair.append(_div_full_f32(a_v, total))
-                                p = pack_f32x2_to_bf16x2(s_pair[0], s_pair[1])
-                                pk.append(p)
-                                ml, mh = unpack_bf16x2(p)
-                                mixed[seg * 8 + j * 2] = ml
-                                mixed[seg * 8 + j * 2 + 1] = mh
-                            if cutlass.const_expr(self._aux):
-                                st_global_v4_u32(
-                                    m_addr + Int64(pidx) * Int64(16),
-                                    pk[0],
-                                    pk[1],
-                                    pk[2],
-                                    pk[3],
+                                    for seg in cutlass.range_constexpr(self._segs):
+                                        pidx = tidx + Int32(seg * self._m_threads)
+                                        if pidx < Int32(896):
+                                            bw = ld_global_v4_u32(
+                                                s_addr + Int64(pidx) * Int64(16)
+                                            )
+                                            for j in cutlass.range_constexpr(4):
+                                                vl, vh = unpack_bf16x2(bw[j])
+                                                rb[seg * 8 + j * 2] = vl
+                                                rb[seg * 8 + j * 2 + 1] = vh
+                                ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
+                                sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
+                                ss, sd = _triton_bfly_reduce2_warps(
+                                    ss_l, sd_l, sh_red, tidx, self._warps
                                 )
+                                sc_v = _triton_rsqrt_7168(ss, eps)
+                                t_scores.append(_mul_rn_f32(sd, sc_v))
 
-            tot_m = _triton_bfly_reduce1_warps(
-                _pair_tree_dot_fma_f32(mixed, mixed, self._nelem),
-                sh_red,
-                tidx,
-                self._warps,
-            )
-            rstd = _triton_rsqrt_7168(tot_m, oeps)
-            if tidx < Int32(self._m_threads):
-                for seg in cutlass.range_constexpr(self._segs):
-                    pidx = tidx + Int32(seg * self._m_threads)
-                    if pidx < Int32(896):
-                        nw = ld_global_v4_u32(nm_addr + Int64(pidx) * Int64(16))
-                        ow = []
-                        for j in cutlass.range_constexpr(4):
-                            wl, wh = unpack_bf16x2(nw[j])
-                            np_v = pack_f32x2_to_bf16x2(
-                                _mul_rn_f32(mixed[seg * 8 + j * 2], rstd),
-                                _mul_rn_f32(mixed[seg * 8 + j * 2 + 1], rstd),
-                            )
-                            nl, nh = unpack_bf16x2(np_v)
-                            ow.append(
-                                pack_f32x2_to_bf16x2(
-                                    _mul_rn_f32(wl, nl), _mul_rn_f32(wh, nh)
+                            tile_max = _tree_max_f32(t_scores)
+                            peak = _max_f32(maximum, tile_max)
+                            rescale = _triton_exp_f32(_sub_rn_f32(maximum, peak))
+                            exps = [_triton_exp_f32(_sub_rn_f32(sv, peak)) for sv in t_scores]
+                            total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
+                            if tidx < Int32(self._m_threads):
+                                for seg in cutlass.range_constexpr(self._segs):
+                                    pidx = tidx + Int32(seg * self._m_threads)
+                                    if pidx < Int32(896):
+                                        raw_v = [
+                                            cute.make_rmem_tensor((8,), Float32)
+                                            for _ in range(self._tile)
+                                        ]
+                                        for kk in cutlass.range_constexpr(self._tile):
+                                            src_id = t * self._tile + kk
+                                            s_addr = b_base + Int64(src_id) * b_s * Int64(2)
+                                            bw = ld_global_v4_u32(
+                                                s_addr + Int64(pidx) * Int64(16)
+                                            )
+                                            for j in cutlass.range_constexpr(4):
+                                                vl, vh = unpack_bf16x2(bw[j])
+                                                raw_v[kk][j * 2] = vl
+                                                raw_v[kk][j * 2 + 1] = vh
+                                        for j in cutlass.range_constexpr(8):
+                                            p01 = _fma_rn_f32(
+                                                exps[0],
+                                                raw_v[0][j],
+                                                _mul_rn_f32(exps[1], raw_v[1][j]),
+                                            )
+                                            p23 = _fma_rn_f32(
+                                                exps[2],
+                                                raw_v[2][j],
+                                                _mul_rn_f32(exps[3], raw_v[3][j]),
+                                            )
+                                            s_tile = _add_rn_f32(p01, p23)
+                                            acc[seg * 8 + j] = _fma_rn_f32(
+                                                acc[seg * 8 + j], rescale, s_tile
+                                            )
+                            maximum = peak
+
+                        for kk in cutlass.range_constexpr(self._tile):
+                            src_id = last_tile * self._tile + kk
+                            if cutlass.const_expr(src_id < self._sources):
+                                rb = cute.make_rmem_tensor((self._nelem,), Float32)
+                                for k in cutlass.range_constexpr(self._nelem):
+                                    rb[k] = Float32(0.0)
+                                if tidx < Int32(self._m_threads):
+                                    s_addr = b_base + Int64(src_id) * b_s * Int64(2)
+                                    for seg in cutlass.range_constexpr(self._segs):
+                                        pidx = tidx + Int32(seg * self._m_threads)
+                                        if pidx < Int32(896):
+                                            bw = ld_global_v4_u32(
+                                                s_addr + Int64(pidx) * Int64(16)
+                                            )
+                                            for j in cutlass.range_constexpr(4):
+                                                vl, vh = unpack_bf16x2(bw[j])
+                                                rb[seg * 8 + j * 2] = vl
+                                                rb[seg * 8 + j * 2 + 1] = vh
+                                ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
+                                sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
+                                ss, sd = _triton_bfly_reduce2_warps(
+                                    ss_l, sd_l, sh_red, tidx, self._warps
                                 )
-                            )
-                        st_global_v4_u32(
-                            o_addr + Int64(pidx) * Int64(16),
-                            ow[0],
-                            ow[1],
-                            ow[2],
-                            ow[3],
+                                sc_v = _triton_rsqrt_7168(ss, eps)
+                                last_scores.append(_mul_rn_f32(sd, sc_v))
+                                last_sd.append(sd)
+                                last_sc.append(sc_v)
+                            else:
+                                last_scores.append(Float32(-float("inf")))
+                                last_sd.append(Float32(0.0))
+                                last_sc.append(Float32(0.0))
+
+                    cur_f = cute.make_rmem_tensor((self._nelem,), Float32)
+                    for k in cutlass.range_constexpr(self._nelem):
+                        cur_f[k] = Float32(0.0)
+                    if tidx < Int32(self._m_threads):
+                        for seg in cutlass.range_constexpr(self._segs):
+                            pidx = tidx + Int32(seg * self._m_threads)
+                            if pidx < Int32(896):
+                                if cutlass.const_expr(self._mode == 2):
+                                    pk = _ld_cg_v4_u32(d_addr + Int64(pidx) * Int64(16))
+                                elif cutlass.const_expr(self._mode == 1):
+                                    pw = ld_global_v4_u32(p_addr + Int64(pidx) * Int64(16))
+                                    dw = _ld_cg_v4_u32(d_addr + Int64(pidx) * Int64(16))
+                                    pk = []
+                                    for j in cutlass.range_constexpr(4):
+                                        pl, ph = unpack_bf16x2(pw[j])
+                                        dl, dh = unpack_bf16x2(dw[j])
+                                        pk.append(
+                                            pack_f32x2_to_bf16x2(
+                                                _add_rn_f32(pl, dl), _add_rn_f32(ph, dh)
+                                            )
+                                        )
+                                else:
+                                    pk = ld_global_v4_u32(p_addr + Int64(pidx) * Int64(16))
+                                if cutlass.const_expr(self._mode != 0):
+                                    st_global_v4_u32(
+                                        p_addr + Int64(pidx) * Int64(16),
+                                        pk[0],
+                                        pk[1],
+                                        pk[2],
+                                        pk[3],
+                                    )
+                                if cutlass.const_expr(self._write >= 0):
+                                    st_global_v4_u32(
+                                        b_base
+                                        + Int64(self._write) * b_s * Int64(2)
+                                        + Int64(pidx) * Int64(16),
+                                        pk[0],
+                                        pk[1],
+                                        pk[2],
+                                        pk[3],
+                                    )
+                                for j in cutlass.range_constexpr(4):
+                                    ul, uh = unpack_bf16x2(pk[j])
+                                    cur_f[seg * 8 + j * 2] = ul
+                                    cur_f[seg * 8 + j * 2 + 1] = uh
+
+                    mixed = cute.make_rmem_tensor((self._nelem,), Float32)
+                    for k in cutlass.range_constexpr(self._nelem):
+                        mixed[k] = Float32(0.0)
+
+                    if cutlass.const_expr(self._sources == 0):
+                        for k in cutlass.range_constexpr(self._nelem):
+                            mixed[k] = cur_f[k]
+                        if cutlass.const_expr(self._aux):
+                            if tidx < Int32(self._m_threads):
+                                for seg in cutlass.range_constexpr(self._segs):
+                                    pidx = tidx + Int32(seg * self._m_threads)
+                                    if pidx < Int32(896):
+                                        pk = []
+                                        for j in cutlass.range_constexpr(4):
+                                            pk.append(
+                                                pack_f32x2_to_bf16x2(
+                                                    mixed[seg * 8 + j * 2],
+                                                    mixed[seg * 8 + j * 2 + 1],
+                                                )
+                                            )
+                                        st_global_v4_u32(
+                                            m_addr + Int64(pidx) * Int64(16),
+                                            pk[0],
+                                            pk[1],
+                                            pk[2],
+                                            pk[3],
+                                        )
+                    else:
+                        ss_c_l = _pair_tree_dot_fma_f32(cur_f, cur_f, self._nelem)
+                        sd_c_l = _pair_tree_dot_fma_f32(cur_f, sw, self._nelem)
+                        ss_c, sd_c = _triton_bfly_reduce2_warps(
+                            ss_c_l, sd_c_l, sh_red, tidx, self._warps
                         )
+                        sc_c = _triton_rsqrt_7168(ss_c, eps)
+                        cur_slot = self._sources - last_tile * self._tile
+                        last_scores[cur_slot] = _mul_rn_f32(sd_c, sc_c)
+                        last_sd[cur_slot] = sd_c
+                        last_sc[cur_slot] = sc_c
+
+                        tile_max = _tree_max_f32(last_scores)
+                        peak = _max_f32(maximum, tile_max)
+                        rescale = _triton_exp_f32(_sub_rn_f32(maximum, peak))
+                        neg_peak = _neg_f32(peak)
+                        valid_in_last = self._sources + 1 - last_tile * self._tile
+                        use_fma_score = (self._tile == 2) or (valid_in_last < 4)
+                        exps = []
+                        for kk in cutlass.range_constexpr(self._tile):
+                            src_id = last_tile * self._tile + kk
+                            if cutlass.const_expr(src_id > self._sources):
+                                exps.append(
+                                    _triton_exp_f32(_sub_rn_f32(Float32(-float("inf")), peak))
+                                )
+                            elif cutlass.const_expr(use_fma_score):
+                                exps.append(
+                                    _triton_exp_f32(
+                                        _fma_rn_f32(last_sd[kk], last_sc[kk], neg_peak)
+                                    )
+                                )
+                            else:
+                                exps.append(_triton_exp_f32(_sub_rn_f32(last_scores[kk], peak)))
+                        total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
+
+                        if tidx < Int32(self._m_threads):
+                            for seg in cutlass.range_constexpr(self._segs):
+                                pidx = tidx + Int32(seg * self._m_threads)
+                                if pidx < Int32(896):
+                                    raw_v = [
+                                        cute.make_rmem_tensor((8,), Float32)
+                                        for _ in range(self._tile)
+                                    ]
+                                    for kk in cutlass.range_constexpr(self._tile):
+                                        src_id = last_tile * self._tile + kk
+                                        if cutlass.const_expr(src_id > self._sources):
+                                            for j in cutlass.range_constexpr(8):
+                                                raw_v[kk][j] = Float32(0.0)
+                                        elif cutlass.const_expr(src_id == self._sources):
+                                            for j in cutlass.range_constexpr(8):
+                                                raw_v[kk][j] = cur_f[seg * 8 + j]
+                                        else:
+                                            s_addr = b_base + Int64(src_id) * b_s * Int64(2)
+                                            bw = ld_global_v4_u32(
+                                                s_addr + Int64(pidx) * Int64(16)
+                                            )
+                                            for j in cutlass.range_constexpr(4):
+                                                vl, vh = unpack_bf16x2(bw[j])
+                                                raw_v[kk][j * 2] = vl
+                                                raw_v[kk][j * 2 + 1] = vh
+                                    pk = []
+                                    for j in cutlass.range_constexpr(4):
+                                        s_pair = []
+                                        for sub in cutlass.range_constexpr(2):
+                                            jj = j * 2 + sub
+                                            if cutlass.const_expr(self._tile == 2):
+                                                s_tile = _fma_rn_f32(
+                                                    exps[0],
+                                                    raw_v[0][jj],
+                                                    _mul_rn_f32(exps[1], raw_v[1][jj]),
+                                                )
+                                            else:
+                                                p01 = _fma_rn_f32(
+                                                    exps[0],
+                                                    raw_v[0][jj],
+                                                    _mul_rn_f32(exps[1], raw_v[1][jj]),
+                                                )
+                                                p23 = _fma_rn_f32(
+                                                    exps[2],
+                                                    raw_v[2][jj],
+                                                    _mul_rn_f32(exps[3], raw_v[3][jj]),
+                                                )
+                                                s_tile = _add_rn_f32(p01, p23)
+                                            a_v = _fma_rn_f32(
+                                                acc[seg * 8 + jj], rescale, s_tile
+                                            )
+                                            s_pair.append(_div_full_f32(a_v, total))
+                                        p = pack_f32x2_to_bf16x2(s_pair[0], s_pair[1])
+                                        pk.append(p)
+                                        ml, mh = unpack_bf16x2(p)
+                                        mixed[seg * 8 + j * 2] = ml
+                                        mixed[seg * 8 + j * 2 + 1] = mh
+                                    if cutlass.const_expr(self._aux):
+                                        st_global_v4_u32(
+                                            m_addr + Int64(pidx) * Int64(16),
+                                            pk[0],
+                                            pk[1],
+                                            pk[2],
+                                            pk[3],
+                                        )
+
+                    tot_m = _triton_bfly_reduce1_warps(
+                        _pair_tree_dot_fma_f32(mixed, mixed, self._nelem),
+                        sh_red,
+                        tidx,
+                        self._warps,
+                    )
+                    rstd = _triton_rsqrt_7168(tot_m, oeps)
+                    if tidx < Int32(self._m_threads):
+                        for seg in cutlass.range_constexpr(self._segs):
+                            pidx = tidx + Int32(seg * self._m_threads)
+                            if pidx < Int32(896):
+                                nw = ld_global_v4_u32(nm_addr + Int64(pidx) * Int64(16))
+                                ow = []
+                                for j in cutlass.range_constexpr(4):
+                                    wl, wh = unpack_bf16x2(nw[j])
+                                    np_v = pack_f32x2_to_bf16x2(
+                                        _mul_rn_f32(mixed[seg * 8 + j * 2], rstd),
+                                        _mul_rn_f32(mixed[seg * 8 + j * 2 + 1], rstd),
+                                    )
+                                    nl, nh = unpack_bf16x2(np_v)
+                                    ow.append(
+                                        pack_f32x2_to_bf16x2(
+                                            _mul_rn_f32(wl, nl), _mul_rn_f32(wh, nh)
+                                        )
+                                    )
+                                st_global_v4_u32(
+                                    o_addr + Int64(pidx) * Int64(16),
+                                    ow[0],
+                                    ow[1],
+                                    ow[2],
+                                    ow[3],
+                                )
+                    cute.arch.barrier()
+
+
+ISLAND_WIDE_MAX_ROWS = 128
 
 
 def _validate_wide_grid(rows: int, blocks: int, active_blocks: int) -> None:
     rows_i, blocks_i, ab_i = int(rows), int(blocks), int(active_blocks)
-    if not 1 <= rows_i <= MAX_BLOCKS:
+    if not 1 <= rows_i <= ISLAND_WIDE_MAX_ROWS:
         raise ValueError(
-            f"island wide row reduction requires 1 <= rows <= {MAX_BLOCKS}, got {rows_i}"
+            f"island wide row reduction requires 1 <= rows <= {ISLAND_WIDE_MAX_ROWS}, got {rows_i}"
         )
-    if blocks_i < rows_i:
+    if blocks_i < min(rows_i, MAX_BLOCKS):
         raise ValueError(
-            f"island wide row reduction requires blocks >= rows (got blocks={blocks_i}, rows={rows_i}); "
+            f"island wide row reduction requires blocks >= min(rows, {MAX_BLOCKS}) (got blocks={blocks_i}, rows={rows_i}); "
             "launching fewer blocks than rows leaves trailing output rows unwritten"
         )
     if blocks_i > MAX_BLOCKS:
@@ -1252,6 +1299,7 @@ def get_island_resnorm7168_wide_launcher(
     *,
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
 ) -> Callable[..., None]:
     del device_index
     req_ab = (
@@ -1259,7 +1307,8 @@ def get_island_resnorm7168_wide_launcher(
     )
     ab = max(1, min(req_ab, int(blocks)))
     _validate_wide_grid(rows, blocks, ab)
-    launch = _IslandV4ResNorm7168WideLaunch(rank, rows, ab)
+    ws = int(world_size)
+    launch = _IslandV4ResNorm7168WideLaunch(rank, rows, ab, world_size=ws)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     raw = b12x_compile(
@@ -1282,9 +1331,9 @@ def get_island_resnorm7168_wide_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_resnorm7168_wide.bf16",
-            2,
-            (int(rank), int(rows), int(ab)),
-            labels=("rank", "rows", "active_blocks"),
+            4,
+            (int(rank), int(rows), int(ab), ws),
+            labels=("rank", "rows", "active_blocks", "world_size"),
         ),
     )
 
@@ -1313,12 +1362,13 @@ def get_island_resnorm7168_wide_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_resnorm7168_wide",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (_MAX_WORLD_SIZE - len(slab_addresses))
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -1373,6 +1423,8 @@ def get_island_norm3584_wide_launcher(
     *,
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
+    out_cols: int = 224,
 ) -> Callable[..., None]:
     del device_index
     req_ab = (
@@ -1380,7 +1432,9 @@ def get_island_norm3584_wide_launcher(
     )
     ab = max(1, min(req_ab, int(blocks)))
     _validate_wide_grid(rows, blocks, ab)
-    launch = _IslandV4Norm3584WideLaunch(rank, rows, ab)
+    ws = int(world_size)
+    oc = int(out_cols)
+    launch = _IslandV4Norm3584WideLaunch(rank, rows, ab, world_size=ws, out_cols=oc)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     i32_ph = make_ptr(Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
@@ -1400,9 +1454,9 @@ def get_island_norm3584_wide_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_norm3584_wide.bf16",
-            2,
-            (int(rank), int(rows), int(ab)),
-            labels=("rank", "rows", "active_blocks"),
+            5,
+            (int(rank), int(rows), int(ab), ws, oc),
+            labels=("rank", "rows", "active_blocks", "world_size", "out_cols"),
         ),
     )
 
@@ -1427,12 +1481,13 @@ def get_island_norm3584_wide_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_norm3584_wide",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (_MAX_WORLD_SIZE - len(slab_addresses))
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -1480,6 +1535,7 @@ def get_island_mix7168_wide_launcher(
     *,
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
 ) -> Callable[..., None]:
     del device_index
     req_ab = (
@@ -1488,7 +1544,7 @@ def get_island_mix7168_wide_launcher(
     ab = max(1, min(req_ab, int(blocks)))
     _validate_wide_grid(rows, blocks, ab)
     launch = _IslandV4Mix7168WideLaunch(
-        rank, rows, ab, sources, write, mode, aux, has_addend
+        rank, rows, ab, sources, write, mode, aux, has_addend, world_size=world_size
     )
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -1519,7 +1575,7 @@ def get_island_mix7168_wide_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_mix7168_wide.bf16",
-            2,
+            4,
             (
                 int(rank),
                 int(rows),
@@ -1529,6 +1585,7 @@ def get_island_mix7168_wide_launcher(
                 int(mode),
                 bool(aux),
                 bool(has_addend),
+                int(world_size),
             ),
             labels=(
                 "rank",
@@ -1539,6 +1596,7 @@ def get_island_mix7168_wide_launcher(
                 "mode",
                 "aux",
                 "has_addend",
+                "world_size",
             ),
         ),
     )
@@ -1574,12 +1632,13 @@ def get_island_mix7168_wide_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_mix7168_wide",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (_MAX_WORLD_SIZE - len(slab_addresses))
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,

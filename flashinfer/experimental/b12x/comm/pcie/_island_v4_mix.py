@@ -237,8 +237,11 @@ class _IslandV4Mix7168Launch:
         aux: bool,
         has_addend: bool,
         use_full: bool = True,
+        world_size: int = _MAX_WORLD_SIZE,
     ):
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
@@ -371,6 +374,7 @@ class _IslandV4Mix7168Launch:
                 self._ab,
                 self._has_addend,
                 self._use_full,
+                self._num_islands,
             )
 
             if tidx == Int32(0):
@@ -737,6 +741,7 @@ def get_island_mix7168_launcher(
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
     use_full: bool | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
 ) -> Callable[..., None]:
     del device_index
     default_ab = 8
@@ -746,7 +751,7 @@ def get_island_mix7168_launcher(
         ab = 1
     full = (int(rows) <= 8) if use_full is None else bool(use_full)
     launch = _IslandV4Mix7168Launch(
-        rank, rows, ab, sources, write, mode, aux, has_addend, use_full=full
+        rank, rows, ab, sources, write, mode, aux, has_addend, use_full=full, world_size=world_size
     )
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -770,7 +775,7 @@ def get_island_mix7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_mix7168.bf16",
-            3,
+            4,
             (
                 int(rank),
                 int(rows),
@@ -781,6 +786,7 @@ def get_island_mix7168_launcher(
                 bool(aux),
                 bool(has_addend),
                 bool(full),
+                int(world_size),
             ),
             labels=(
                 "rank",
@@ -792,6 +798,7 @@ def get_island_mix7168_launcher(
                 "aux",
                 "has_addend",
                 "use_full",
+                "world_size",
             ),
         ),
     )
@@ -826,12 +833,13 @@ def get_island_mix7168_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_mix7168",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (_MAX_WORLD_SIZE - len(slab_addresses))
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,

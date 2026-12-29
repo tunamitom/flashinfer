@@ -700,18 +700,7 @@ class Bvt33DecW1N8FusedSiluKernel:
         l2_policy = create_l2_evict_first_policy()
 
         eid = b3_ld_nc_i32(Int64(topk_ids_ptr.toint()) + Int64(route) * Int64(4))
-        if eid < Int32(0) or eid >= Int32(self.experts):
-            if tid < Int32(8):
-                b3_st_global_f16_from_f32(
-                    Int64(d_act_raw_ptr.toint())
-                    + (
-                        Int64(route) * Int64(self.inter)
-                        + Int64(n8_idx * Int32(8) + tid)
-                    )
-                    * Int64(2),
-                    Float32(0.0),
-                )
-        else:
+        if eid >= Int32(0) and eid < Int32(self.experts):
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
             bvt33_load_codebook_smem_v4_n(
@@ -924,22 +913,7 @@ class Bvt33DecW1N16FusedSiluKernel:
         l2_policy = create_l2_evict_first_policy()
 
         eid = b3_ld_nc_i32(Int64(topk_ids_ptr.toint()) + Int64(route) * Int64(4))
-        if eid < Int32(0) or eid >= Int32(self.experts):
-            rep = Int32(0)
-            while rep < n_rep:
-                n16_idx = bidx_i * n_rep + rep
-                if tid < Int32(16):
-                    b3_st_global_f16_from_f32(
-                        Int64(d_act_raw_ptr.toint())
-                        + (
-                            Int64(route) * Int64(self.inter)
-                            + Int64(n16_idx * Int32(16) + tid)
-                        )
-                        * Int64(2),
-                        Float32(0.0),
-                    )
-                rep = rep + Int32(1)
-        else:
+        if eid >= Int32(0) and eid < Int32(self.experts):
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
             bvt33_load_codebook_smem_v4_n(
@@ -1094,6 +1068,7 @@ class Bvt33DecW2FusedH128Kernel:
         sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
+        zero_invalid: bool = True,
         max_rregcount: int = 64,
     ):
         self.experts = int(experts)
@@ -1107,6 +1082,7 @@ class Bvt33DecW2FusedH128Kernel:
         self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
+        self.zero_invalid = bool(zero_invalid)
         self.max_rregcount = int(max_rregcount)
 
     @cute.jit
@@ -1173,26 +1149,27 @@ class Bvt33DecW2FusedH128Kernel:
 
         eid = b3_ld_nc_i32(Int64(topk_ids_ptr.toint()) + Int64(route) * Int64(4))
         if eid < Int32(0) or eid >= Int32(self.experts):
-            rep = Int32(0)
-            while rep < n_rep:
-                n_blk = bidx_i * n_rep + rep
-                if tid < Int32(self.n_tile):
-                    col = n_blk * Int32(self.n_tile) + tid
-                    if cutlass.const_expr(self.out_is_fp16):
-                        b3_st_global_f16_from_f32(
-                            Int64(routes_out_ptr.toint())
-                            + (Int64(route) * Int64(self.hidden) + Int64(col))
-                            * Int64(2),
-                            Float32(0.0),
-                        )
-                    else:
-                        b3_st_global_f32(
-                            Int64(routes_out_ptr.toint())
-                            + (Int64(route) * Int64(self.hidden) + Int64(col))
-                            * Int64(4),
-                            Float32(0.0),
-                        )
-                rep = rep + Int32(1)
+            if cutlass.const_expr(self.zero_invalid):
+                rep = Int32(0)
+                while rep < n_rep:
+                    n_blk = bidx_i * n_rep + rep
+                    if tid < Int32(self.n_tile):
+                        col = n_blk * Int32(self.n_tile) + tid
+                        if cutlass.const_expr(self.out_is_fp16):
+                            b3_st_global_f16_from_f32(
+                                Int64(routes_out_ptr.toint())
+                                + (Int64(route) * Int64(self.hidden) + Int64(col))
+                                * Int64(2),
+                                Float32(0.0),
+                            )
+                        else:
+                            b3_st_global_f32(
+                                Int64(routes_out_ptr.toint())
+                                + (Int64(route) * Int64(self.hidden) + Int64(col))
+                                * Int64(4),
+                                Float32(0.0),
+                            )
+                    rep = rep + Int32(1)
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w2_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
@@ -2420,10 +2397,10 @@ class Bvt33M16W1Fused8WarpKernel:
                         v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
                         v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
                     else:
-                        v0 = b3_act_up(v0, self.clamp_scale)
-                        v1 = b3_act_up(v1, self.clamp_scale)
-                        v2 = b3_act_up(v2, self.clamp_scale)
-                        v3 = b3_act_up(v3, self.clamp_scale)
+                        v0 = b3_act_up(v0, self.clamp_scale, self.activation)
+                        v1 = b3_act_up(v1, self.clamp_scale, self.activation)
+                        v2 = b3_act_up(v2, self.clamp_scale, self.activation)
+                        v3 = b3_act_up(v3, self.clamp_scale, self.activation)
                     b3_st_shared_u32(
                         s_a + plane_off + Uint32((r0 * Int32(128) + c) * Int32(2)),
                         b3_pack_f32x2_to_h2(v0, v1),

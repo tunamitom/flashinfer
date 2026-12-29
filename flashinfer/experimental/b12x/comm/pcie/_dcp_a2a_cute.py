@@ -2243,6 +2243,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
         batch: Int32,
         first_packs: Int32,
         second_packs: Int32,
+        out_first_packs: Int32,
+        out_second_packs: Int32,
         slot_delta_256b: Int32,
         grid_x: Int32,
         stream: cuda.CUstream,
@@ -2289,6 +2291,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             batch,
             first_packs,
             second_packs,
+            out_first_packs,
+            out_second_packs,
             slot_delta_256b,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -2343,6 +2347,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
         batch: Int32,
         first_packs: Int32,
         second_packs: Int32,
+        out_first_packs: Int32,
+        out_second_packs: Int32,
         slot_delta_256b: Int32,
     ) -> None:
         staging = (
@@ -2443,17 +2449,15 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             max_blocks=_MAX_BLOCKS,
         )
 
-        first_output_packs = owned_rows * Int32(self._world_size) * first_packs
+        first_output_packs = owned_rows * out_first_packs
         linear = Int32(tidx)
         if cutlass.const_expr(self._load_batch == 2):
             while linear + Int32(self._threads) < first_output_packs:
                 addresses, destinations = (), ()
                 for item in cutlass.range_constexpr(2):
                     current = linear + Int32(item) * Int32(self._threads)
-                    batch_index = current // (Int32(self._world_size) * first_packs)
-                    row_pack = current - (
-                        batch_index * Int32(self._world_size) * first_packs
-                    )
+                    batch_index = current // out_first_packs
+                    row_pack = current - (batch_index * out_first_packs)
                     batch_index = batch_index * grid + row_group
                     source_rank = row_pack // first_packs
                     pack = row_pack - source_rank * first_packs
@@ -2480,9 +2484,9 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                     + (source_base + Int64(pack)) * Int64(4)
                                 ).toint()
                             )
-                    output_pack = Int64(batch_index) * Int64(self._world_size) * Int64(
-                        first_packs
-                    ) + Int64(row_pack)
+                    output_pack = Int64(batch_index) * Int64(out_first_packs) + Int64(
+                        row_pack
+                    )
                     addresses += (source_address,)
                     destinations += (
                         Int64((output_first + output_pack * Int64(4)).toint()),
@@ -2493,8 +2497,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                 st_global_v4_u32(destinations[1], *words1)
                 linear += Int32(2) * Int32(self._threads)
         while linear < first_output_packs:
-            batch_index = linear // (Int32(self._world_size) * first_packs)
-            row_pack = linear - (batch_index * Int32(self._world_size) * first_packs)
+            batch_index = linear // out_first_packs
+            row_pack = linear - (batch_index * out_first_packs)
             batch_index = batch_index * grid + row_group
             source_rank = row_pack // first_packs
             pack = row_pack - source_rank * first_packs
@@ -2522,9 +2526,9 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     )
             output_pack = Int64(linear)
             if cutlass.const_expr(self._row_blocks != 1):
-                output_pack = Int64(batch_index) * Int64(self._world_size) * Int64(
-                    first_packs
-                ) + Int64(row_pack)
+                output_pack = Int64(batch_index) * Int64(out_first_packs) + Int64(
+                    row_pack
+                )
             _copy_16b_addr(
                 source_address,
                 Int64((output_first + output_pack * Int64(4)).toint()),
@@ -2532,19 +2536,15 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             linear += Int32(self._threads)
 
         if cutlass.const_expr(not self._kimi_topk):
-            second_output_packs = owned_rows * Int32(self._world_size) * second_packs
+            second_output_packs = owned_rows * out_second_packs
             linear = Int32(tidx)
             if cutlass.const_expr(self._load_batch == 2):
                 while linear + Int32(self._threads) < second_output_packs:
                     addresses, destinations = (), ()
                     for item in cutlass.range_constexpr(2):
                         current = linear + Int32(item) * Int32(self._threads)
-                        batch_index = current // (
-                            Int32(self._world_size) * second_packs
-                        )
-                        row_pack = current - (
-                            batch_index * Int32(self._world_size) * second_packs
-                        )
+                        batch_index = current // out_second_packs
+                        row_pack = current - (batch_index * out_second_packs)
                         batch_index = batch_index * grid + row_group
                         source_rank = row_pack // second_packs
                         pack = row_pack - source_rank * second_packs
@@ -2579,8 +2579,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                     ).toint()
                                 )
                         output_pack = Int64(batch_index) * Int64(
-                            self._world_size
-                        ) * Int64(second_packs) + Int64(row_pack)
+                            out_second_packs
+                        ) + Int64(row_pack)
                         addresses += (source_address,)
                         destinations += (
                             Int64((output_second + output_pack * Int64(4)).toint()),
@@ -2591,10 +2591,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     st_global_v4_u32(destinations[1], *words1)
                     linear += Int32(2) * Int32(self._threads)
             while linear < second_output_packs:
-                batch_index = linear // (Int32(self._world_size) * second_packs)
-                row_pack = linear - (
-                    batch_index * Int32(self._world_size) * second_packs
-                )
+                batch_index = linear // out_second_packs
+                row_pack = linear - (batch_index * out_second_packs)
                 batch_index = batch_index * grid + row_group
                 source_rank = row_pack // second_packs
                 pack = row_pack - source_rank * second_packs
@@ -2624,9 +2622,9 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                         )
                 output_pack = Int64(linear)
                 if cutlass.const_expr(self._row_blocks != 1):
-                    output_pack = Int64(batch_index) * Int64(self._world_size) * Int64(
-                        second_packs
-                    ) + Int64(row_pack)
+                    output_pack = Int64(batch_index) * Int64(out_second_packs) + Int64(
+                        row_pack
+                    )
                 _copy_16b_addr(
                     source_address,
                     Int64((output_second + output_pack * Int64(4)).toint()),
@@ -3477,6 +3475,8 @@ def _get_compiled_all_gather_pair(
         1,
         1,
         1,
+        1,
+        1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             (
@@ -3484,7 +3484,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            5,
+            6,
             key,
             labels=(
                 "world_size",
@@ -3511,11 +3511,23 @@ def _get_compiled_all_gather_pair(
         first_packs: int,
         second_packs: int,
         slot_delta_256b: int,
+        out_first_packs: int | None = None,
+        out_second_packs: int | None = None,
     ) -> None:
         """Launch the compiled paired all-gather kernel with runtime arguments."""
         stages = _pad_ptrs(staging_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
         grid_x = min(int(batch), int(row_blocks))
+        eff_out_first = (
+            int(world_size) * int(first_packs)
+            if out_first_packs is None
+            else int(out_first_packs)
+        )
+        eff_out_second = (
+            int(world_size) * int(second_packs)
+            if out_second_packs is None
+            else int(out_second_packs)
+        )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             grid_x,
@@ -3534,6 +3546,8 @@ def _get_compiled_all_gather_pair(
             int(batch),
             int(first_packs),
             int(second_packs),
+            eff_out_first,
+            eff_out_second,
             int(slot_delta_256b),
             grid_x,
             launch_stream,
@@ -3740,10 +3754,24 @@ def all_gather_pair(
     second_row_bytes: int,
     device_slot_selection: bool,
     slot_delta_bytes: int,
+    out_first_row_bytes: int | None = None,
+    out_second_row_bytes: int | None = None,
     launcher: Callable | None = None,
 ) -> None:
     if first_row_bytes % 16 or second_row_bytes % 16:
         raise ValueError("paired DCP rows must be multiples of 16 bytes")
+    eff_out_first_bytes = (
+        world_size * first_row_bytes
+        if out_first_row_bytes is None
+        else int(out_first_row_bytes)
+    )
+    eff_out_second_bytes = (
+        world_size * second_row_bytes
+        if out_second_row_bytes is None
+        else int(out_second_row_bytes)
+    )
+    if eff_out_first_bytes % 16 or eff_out_second_bytes % 16:
+        raise ValueError("paired DCP output rows must be multiples of 16 bytes")
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     if launcher is None:
         launcher = _get_compiled_all_gather_pair(
@@ -3768,6 +3796,8 @@ def all_gather_pair(
         first_row_bytes // 16,
         second_row_bytes // 16,
         slot_delta_256b,
+        out_first_packs=eff_out_first_bytes // 16,
+        out_second_packs=eff_out_second_bytes // 16,
     )
 
 

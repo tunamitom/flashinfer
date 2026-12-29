@@ -477,8 +477,13 @@ def _route_benchmark_call(state):
     features = torch.arange(rows * 896, dtype=torch.long).reshape(rows, 896)
     latent_bytes = torch.arange(rows * 3584, dtype=torch.int32).reshape(rows, 3584)
     world = state.query.world_size
-    down_cols = 3584 // world
-    router_cols = 896 // world
+    if world == 12:
+        down_cols, router_cols = 320, 80
+    else:
+        down_cols = 3584 // world
+        router_cols = 896 // world
+    down_start, down_end = rank * down_cols, min((rank + 1) * down_cols, 3584)
+    router_start, router_end = rank * router_cols, min((rank + 1) * router_cols, 896)
     for seed in (0, 1, 2):
         # These logits give exactly representable sigmoid scores on CPU and GPU.
         # Permute score groups across experts so a wrong rank order remains visible.
@@ -496,14 +501,20 @@ def _route_benchmark_call(state):
         denominator = top.sum(1, keepdim=True)
         weights = top * torch.where(denominator > 0, 1.0 / denominator, 1.0)
         latent = (latent_bytes * 97 + seed * 117).to(torch.int16).view(torch.bfloat16)
+        local_down = torch.zeros((rows, down_cols), dtype=torch.bfloat16)
+        if down_end > down_start:
+            local_down[:, : down_end - down_start].copy_(latent[:, down_start:down_end])
+        local_router = torch.zeros((rows, router_cols), dtype=torch.float32)
+        if router_end > router_start:
+            local_router[:, : router_end - router_start].copy_(
+                logits[:, router_start:router_end]
+            )
         cases.append(
             tuple(
                 v.to(device)
                 for v in (
-                    latent[:, rank * down_cols : (rank + 1) * down_cols].contiguous(),
-                    logits[
-                        :, rank * router_cols : (rank + 1) * router_cols
-                    ].contiguous(),
+                    local_down,
+                    local_router,
                     bias,
                     latent,
                     logits,

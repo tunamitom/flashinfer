@@ -211,7 +211,7 @@ def _configs(query, device=None):
             )
             is_tp16_ring16 = (
                 name == "dcp_ring"
-                and query.world_size == 16
+                and query.world_size in (12, 16)
                 and int(call.get("block_limit", 8)) == 16
             )
             phys_blocks = 16 if (is_dcp8_selected or is_tp16_ring16) else 8
@@ -455,7 +455,7 @@ def _validate_query(query, device):
             raise ValueError("native alternatives must use the same rank group")
         if name in ("dcp_route_separate", "dcp_route_row") and (
             query.operation != "all_gather_pair_kimi_topk"
-            or query.world_size not in (8, 16)
+            or query.world_size not in (8, 12, 16)
             or native.call.get("route_transport")
             != {"dcp_route_separate": "separate", "dcp_route_row": "row"}[name]
         ):
@@ -475,10 +475,12 @@ def _validate_query(query, device):
             raise ValueError("pairwise LSE tuning requires its DCP4 native schedule")
         if name in ISLAND_VARIANTS and (
             query.operation != "all_reduce"
-            or query.world_size != 16
+            or query.world_size not in (12, 16)
             or native.surface != "PCIeIslandRSAllReduce.all_reduce"
         ):
-            raise ValueError("island launch tuning requires its TP16 reduction owner")
+            raise ValueError(
+                "island launch tuning requires its TP12/TP16 reduction owner"
+            )
         if name in ISLAND_VARIANTS:
             from ._island_rs_cute import island_rs_peers
 
@@ -512,6 +514,10 @@ def _validate_query(query, device):
             query.operation != "all_gather_heads"
             or (
                 query.world_size not in (8, 16)
+                and not (
+                    query.world_size == 12
+                    and name in ("dcp_ring", "dcp_phased")
+                )
                 and not (
                     query.world_size == 4
                     and name

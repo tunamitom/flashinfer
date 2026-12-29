@@ -451,6 +451,16 @@ def query_from_runtime(
             raise ValueError(
                 "ce_local transport is not supported for row_to_col_all_to_all"
             )
+        wire = str(raw.get("wire", "bf16"))
+        if wire not in ("bf16", "int8_blk32", "int8_blk32_cross"):
+            raise ValueError(f"unsupported island row-shard wire {wire!r}")
+        if (
+            wire != "bf16"
+            and surface != "PCIeIslandRSAllReduce.reduce_scatter"
+        ):
+            raise ValueError(
+                f"wire={wire!r} is only supported for PCIeIslandRSAllReduce.reduce_scatter"
+            )
         controls = {
             "threads": threads,
             "blocks": blocks,
@@ -460,6 +470,8 @@ def query_from_runtime(
         }
         if transport != "sm_local":
             controls["transport"] = transport
+        if wire != "bf16":
+            controls["wire"] = wire
         setup = {
             "max_elements": int(runtime.max_elements),
             "quarter_capacity": int(runtime.quarter_capacity),
@@ -572,7 +584,12 @@ def compile_owner_surface(query_payload, ordinal):
             if call.get("cross_island_dma", False):
                 from ._island_copy import get_packet_programs
 
-                return get_packet_programs(query.rank, call["threads"], ordinal)
+                return get_packet_programs(
+                    query.rank,
+                    call["threads"],
+                    ordinal,
+                    world_size=query.world_size,
+                )
             return get_island_rs_launcher(
                 query.world_size,
                 query.rank,
@@ -591,6 +608,8 @@ def compile_owner_surface(query_payload, ordinal):
                 call["threads"],
                 ordinal,
                 transport=call.get("transport", "sm_local"),
+                world_size=query.world_size,
+                wire=call.get("wire", "bf16"),
             )
         if query.surface == "PCIeIslandRSAllReduce.all_gather":
             from ._island_copy import get_all_gather_programs
@@ -600,12 +619,16 @@ def compile_owner_surface(query_payload, ordinal):
                 call["threads"],
                 ordinal,
                 transport=call.get("transport", "sm_local"),
+                world_size=query.world_size,
             )
         if query.surface == "PCIeIslandRSAllReduce.row_to_col_all_to_all":
             from ._island_copy import get_row_to_col_all_to_all_programs
 
             return get_row_to_col_all_to_all_programs(
-                query.rank, call["threads"], ordinal
+                query.rank,
+                call["threads"],
+                ordinal,
+                world_size=query.world_size,
             )
     raise ValueError(f"unsupported PCIe owner surface {query.surface!r}")
 

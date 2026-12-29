@@ -260,21 +260,23 @@ def _validate_csr_contents(
     k: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Validate CSR row pointers, column bounds/uniqueness, and zeroed dense slots."""
-    nnz = int(csr_col_val.numel())
+    capacity = int(csr_col_val.numel())
     if int(csr_row_ptr[0].item()) != 0:
         raise ValueError(f"csr_row_ptr[0] must be 0, got {int(csr_row_ptr[0].item())}")
-    if int(csr_row_ptr[-1].item()) != nnz:
+    nnz = int(csr_row_ptr[-1].item())
+    if nnz < 0 or nnz > capacity:
         raise ValueError(
-            f"csr_row_ptr[-1] ({int(csr_row_ptr[-1].item())}) must equal "
-            f"csr_col_val length ({nnz})"
+            f"csr_row_ptr[-1] ({nnz}) must satisfy 0 <= nnz <= csr_col_val length ({capacity})"
         )
     row_counts = csr_row_ptr[1:].to(torch.int64) - csr_row_ptr[:-1].to(torch.int64)
     if bool((row_counts < 0).any().item()):
         raise ValueError("csr_row_ptr must be non-decreasing")
+    if nnz < capacity and bool((csr_col_val[nnz:] != 0).any().item()):
+        raise ValueError("trailing csr_col_val padding beyond csr_row_ptr[-1] must be zero")
     if nnz == 0:
         return None, None
 
-    cv = csr_col_val.to(torch.int64)
+    cv = csr_col_val[:nnz].to(torch.int64)
     out_cols = cv & 0xFFFF
     if bool((out_cols >= k).any().item()):
         raise ValueError(f"csr_col_val contains column index >= in_features ({k})")
@@ -313,9 +315,44 @@ def _validate_csr_contents(
 
 _VALIDATED_CSR_LOCK = threading.Lock()
 _VALIDATED_CSR_CACHE: dict[
-    tuple[int, int, int],
-    tuple[weakref.ref, weakref.ref, weakref.ref, tuple[object, ...]],
+    tuple[object, ...],
+    tuple[weakref.ref, int, weakref.ref, int, weakref.ref, int],
 ] = {}
+
+
+def _csr_cache_owner(tensor: torch.Tensor) -> torch.Tensor:
+    base = tensor._base
+    return tensor if base is None else base
+
+
+def _csr_cache_addr_key(
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    n: int,
+    k: int,
+) -> tuple[object, ...] | None:
+    # Only cache CUDA tensors: CPU storage never launches the CUDA kernel and
+    # can be mutated externally through NumPy views without changing _version.
+    if (
+        packed_dense.device.type != "cuda"
+        or is_fake(packed_dense)
+        or packed_dense.is_inference()
+        or csr_row_ptr.is_inference()
+        or csr_col_val.is_inference()
+    ):
+        return None
+    return (
+        packed_dense.device,
+        int(packed_dense.data_ptr()),
+        tuple(packed_dense.shape),
+        int(csr_row_ptr.data_ptr()),
+        tuple(csr_row_ptr.shape),
+        int(csr_col_val.data_ptr()),
+        tuple(csr_col_val.shape),
+        int(n),
+        int(k),
+    )
 
 
 def _csr_cache_fingerprint(
@@ -753,9 +790,20 @@ def _evict_csr_validated(
     csr_row_ptr: torch.Tensor,
     csr_col_val: torch.Tensor,
 ) -> None:
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    target = (
+        packed_dense.device,
+        int(packed_dense.data_ptr()),
+        int(csr_row_ptr.data_ptr()),
+        int(csr_col_val.data_ptr()),
+    )
     with _VALIDATED_CSR_LOCK:
-        _VALIDATED_CSR_CACHE.pop(key, None)
+        stale = [
+            key
+            for key in _VALIDATED_CSR_CACHE
+            if (key[0], key[1], key[3], key[5]) == target
+        ]
+        for key in stale:
+            _VALIDATED_CSR_CACHE.pop(key, None)
 
 
 def _is_csr_cached_valid(
@@ -765,20 +813,23 @@ def _is_csr_cached_valid(
     n: int,
     k: int,
 ) -> bool:
-    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    key = _csr_cache_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if key is None:
         return False
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
     with _VALIDATED_CSR_LOCK:
         entry = _VALIDATED_CSR_CACHE.get(key)
     if entry is None:
         return False
-    w_pd, w_rp, w_cv, cached_fp = entry
+    w_pd, v_pd, w_rp, v_rp, w_cv, v_cv = entry
+    o_pd, o_rp, o_cv = w_pd(), w_rp(), w_cv()
+    if o_pd is None or o_rp is None or o_cv is None:
+        return False
+    if o_pd.is_inference() or o_rp.is_inference() or o_cv.is_inference():
+        return False
     return (
-        w_pd() is packed_dense
-        and w_rp() is csr_row_ptr
-        and w_cv() is csr_col_val
-        and cached_fp == fp
+        int(o_pd._version) == v_pd
+        and int(o_rp._version) == v_rp
+        and int(o_cv._version) == v_cv
     )
 
 
@@ -789,20 +840,26 @@ def _record_validated_csr(
     n: int,
     k: int,
 ) -> None:
-    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    key = _csr_cache_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if key is None:
         return
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    owner_pd = _csr_cache_owner(packed_dense)
+    owner_rp = _csr_cache_owner(csr_row_ptr)
+    owner_cv = _csr_cache_owner(csr_col_val)
+    if owner_pd.is_inference() or owner_rp.is_inference() or owner_cv.is_inference():
+        return
 
     def _evict(_ref, k_evict=key):
         with _VALIDATED_CSR_LOCK:
             _VALIDATED_CSR_CACHE.pop(k_evict, None)
 
     entry = (
-        weakref.ref(packed_dense, _evict),
-        weakref.ref(csr_row_ptr, _evict),
-        weakref.ref(csr_col_val, _evict),
-        fp,
+        weakref.ref(owner_pd, _evict),
+        int(owner_pd._version),
+        weakref.ref(owner_rp, _evict),
+        int(owner_rp._version),
+        weakref.ref(owner_cv, _evict),
+        int(owner_cv._version),
     )
     with _VALIDATED_CSR_LOCK:
         _VALIDATED_CSR_CACHE[key] = entry
@@ -1198,7 +1255,11 @@ class BF12CSRWeight:
 
 
 @torch.no_grad()
-def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+def pack_bf12_csr_weight(
+    weight: torch.Tensor,
+    *,
+    exp_lut: Sequence[int] | None = None,
+) -> BF12CSRWeight:
     """Losslessly pack a contiguous ``[N, K]`` BF16 weight into BF12 + CSR format.
 
     Streams in ``BF12_TILE_N``-aligned row chunks so peak temporary storage stays
@@ -1243,8 +1304,18 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
             del u16_chunk
 
         counts[0] = counts[0] - pos_zero_count
-        _, top_idx = torch.sort(counts, descending=True, stable=True)
-        top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
+        if exp_lut is not None:
+            if len(exp_lut) != BF12_LUT_SIZE or int(exp_lut[BF12_OUTLIER_CODE]) != 0:
+                raise ValueError(
+                    f"exp_lut must have length {BF12_LUT_SIZE} with entry {BF12_OUTLIER_CODE} == 0"
+                )
+            top15_vals = [int(v) for v in exp_lut[:15]]
+            if any(not (0 <= v <= 255) for v in top15_vals) or len(set(top15_vals)) != 15:
+                raise ValueError("exp_lut[:15] must contain 15 distinct uint8 exponents")
+            top15 = torch.tensor(top15_vals, dtype=torch.uint8, device=device)
+        else:
+            _, top_idx = torch.sort(counts, descending=True, stable=True)
+            top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
 
         exact_nnz = int((counts.sum() - counts[top15.to(torch.int64)].sum()).item())
         if exact_nnz > _MAX_INT32:
@@ -1398,7 +1469,7 @@ def unpack_bf12_csr_weight(weight: BF12CSRWeight) -> torch.Tensor:
         u16 = (((sm_i & 0x80) << 8) | (exps << 7) | (sm_i & 0x7F)).to(torch.uint16)
 
         if out_rows is not None and out_cols is not None:
-            cv = weight.csr_col_val.to(torch.int64)
+            cv = weight.csr_col_val[: out_rows.numel()].to(torch.int64)
             out_vals = ((cv >> 16) & 0xFFFF).to(torch.uint16)
             u16.view(torch.int16)[out_rows, out_cols] = out_vals.view(torch.int16)
 

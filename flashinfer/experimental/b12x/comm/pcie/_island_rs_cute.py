@@ -593,16 +593,30 @@ _STREAM_FINAL = 20
 _STREAM_WORDS = 512
 
 
-def island_rs_peers(rank: int, world_size: int) -> tuple[int, ...]:
-    """Slabs this rank maps: three island lanes, three same-lane partners."""
+def _cross_partner(island: int, step_d: int, num_islands: int) -> int:
+    """Return the cross-island partner for step ``step_d`` in ``0..num_islands-1``.
 
-    if world_size != _MAX_WORLD_SIZE:
-        raise ValueError(f"island reduce-scatter requires TP16, got TP{world_size}")
+    Uses XOR on 4 islands (preserving the exact TP16 schedule) and cyclic rotation
+    on 3 islands (where XOR would produce out-of-bounds island index 3).
+    """
+    if num_islands == 4:
+        return island ^ step_d
+    return (island + step_d) % num_islands
+
+
+def island_rs_peers(rank: int, world_size: int) -> tuple[int, ...]:
+    """Slabs this rank maps: three island lanes plus same-lane remote island partners."""
+
+    if world_size not in (12, 16):
+        raise ValueError(
+            f"island reduce-scatter requires TP12 or TP16, got TP{world_size}"
+        )
     if not 0 <= rank < world_size:
         raise ValueError(f"invalid rank {rank} for TP{world_size}")
+    num_islands = world_size // _ISLAND_SIZE
     island, lane = divmod(rank, _ISLAND_SIZE)
     lanes = {island * _ISLAND_SIZE + p for p in range(_ISLAND_SIZE)}
-    partners = {j * _ISLAND_SIZE + lane for j in range(_MAX_ISLANDS)}
+    partners = {j * _ISLAND_SIZE + lane for j in range(num_islands)}
     return tuple(sorted((lanes | partners) - {rank}))
 
 
@@ -620,7 +634,7 @@ class _IslandRSLaunch:
         local_push: bool = False,
         cross_island_push: bool = False,
     ) -> None:
-        if world_size != _MAX_WORLD_SIZE:
+        if world_size not in (12, 16):
             raise ValueError(f"unsupported world size {world_size}")
         if not 0 <= rank < world_size:
             raise ValueError(f"invalid rank {rank} for world size {world_size}")
@@ -628,6 +642,7 @@ class _IslandRSLaunch:
             raise ValueError("threads must be a multiple of 32 in [32, 1024]")
         if type(cross_island_rsag) is not bool:
             raise TypeError("cross_island_rsag must be a boolean")
+        self._num_islands = world_size // _ISLAND_SIZE
         if type(local_push) is not bool:
             raise TypeError("local_push must be a boolean")
         if type(cross_island_push) is not bool:
@@ -793,7 +808,9 @@ class _IslandRSLaunch:
             ):
                 if bidx < active_blocks:
                     quarter = (elements // Int64(2) + Int64(3)) // Int64(4)
-                    partition = (quarter + Int64(3)) // Int64(4)
+                    partition = (
+                        quarter + Int64(self._num_islands - 1)
+                    ) // Int64(self._num_islands)
                     span = Int64(active_blocks) * Int64(_STREAM_WORDS)
                     slices = (partition + span - Int64(1)) // span
                     shared_generation[2] = _atomic_add_global_u32(
@@ -872,20 +889,32 @@ class _IslandRSLaunch:
         cute.arch.barrier(barrier_id=barrier, number_of_threads=self._threads // 4)
         _record_group_time(timing_records, timing_record, 4, timing_enabled, group_tid)
         if group_tid == Int32(0):
-            for peer in cutlass.range_constexpr(4):
-                if cutlass.const_expr(cross):
+            if cutlass.const_expr(cross):
+                for peer in cutlass.range_constexpr(self._num_islands):
                     destination = peer * 4 + self._lane
-                    sender = self._island
-                else:
-                    destination = self._island * 4 + peer
-                    sender = self._lane
-                _store_relaxed_sys_u32(
-                    _flag_address(
-                        Int64(slabs[destination].toint()), region, bidx, Int32(sender)
+                    _store_relaxed_sys_u32(
+                        _flag_address(
+                            Int64(slabs[destination].toint()),
+                            region,
+                            bidx,
+                            Int32(self._island),
+                        )
+                        + Int64(offset),
+                        tag,
                     )
-                    + Int64(offset),
-                    tag,
-                )
+            else:
+                for peer in cutlass.range_constexpr(4):
+                    destination = self._island * 4 + peer
+                    _store_relaxed_sys_u32(
+                        _flag_address(
+                            Int64(slabs[destination].toint()),
+                            region,
+                            bidx,
+                            Int32(self._lane),
+                        )
+                        + Int64(offset),
+                        tag,
+                    )
         _record_group_time(timing_records, timing_record, 5, timing_enabled, group_tid)
 
     @cute.jit
@@ -898,9 +927,10 @@ class _IslandRSLaunch:
         tag,
         group_tid,
         barrier: cutlass.Constexpr,
+        count: cutlass.Constexpr = 4,
     ):
         if group_tid == Int32(0):
-            for peer in cutlass.range_constexpr(4):
+            for peer in cutlass.range_constexpr(count):
                 _wait_for(
                     _flag_address(self_base, region, bidx, Int32(peer)) + Int64(offset),
                     tag,
@@ -935,7 +965,7 @@ class _IslandRSLaunch:
         if (
             Int64(input_ptr.toint()) % Int64(16) == Int64(0)
             and Int64(output_ptr.toint()) % Int64(16) == Int64(0)
-            and elements % Int64(128) == Int64(0)
+            and elements % Int64(self._num_islands * 32) == Int64(0)
         ):
             self._stream_participate_words(
                 slabs,
@@ -1013,7 +1043,9 @@ class _IslandRSLaunch:
             final_offset += quarter_capacity * Int64(16)
         pairs = elements // Int64(2)
         quarter = (pairs + Int64(3)) // Int64(4)
-        partition = (quarter + Int64(3)) // Int64(4)
+        partition = (quarter + Int64(self._num_islands - 1)) // Int64(
+            self._num_islands
+        )
         span = Int64(gdim) * Int64(_STREAM_WORDS)
         slices = (partition + span - Int64(1)) // span
         group_threads = self._threads // 4
@@ -1067,7 +1099,7 @@ class _IslandRSLaunch:
                             cute.AddressSpace.gmem,
                             assumed_align=4,
                         )
-                        for part in cutlass.range_constexpr(4):
+                        for part in cutlass.range_constexpr(self._num_islands):
                             item = Int64(group_tid) * Int64(width)
                             while item < Int64(_STREAM_WORDS):
                                 position = begin + item
@@ -1117,12 +1149,12 @@ class _IslandRSLaunch:
                 tag = first_slice + Uint32(step) + Uint32(1)
                 begin = Int64(step) * span + Int64(bidx) * Int64(_STREAM_WORDS)
                 self._stream_wait(
-                    self_base, _RS_ARRIVED, _STREAM_READY, bidx, tag, group_tid, 2
+                    self_base, _RS_ARRIVED, _STREAM_READY, bidx, tag, group_tid, 2, 4
                 )
                 _record_group_time(
                     timing_records, timing_record, 2, timing_enabled, group_tid
                 )
-                for part in cutlass.range_constexpr(4):
+                for part in cutlass.range_constexpr(self._num_islands):
                     item = Int64(group_tid) * Int64(width)
                     while item < Int64(_STREAM_WORDS):
                         position = begin + item
@@ -1183,7 +1215,14 @@ class _IslandRSLaunch:
                 tag = first_slice + Uint32(step) + Uint32(1)
                 begin = Int64(step) * span + Int64(bidx) * Int64(_STREAM_WORDS)
                 self._stream_wait(
-                    self_base, _XS_ARRIVED, _STREAM_READY, bidx, tag, group_tid, 3
+                    self_base,
+                    _XS_ARRIVED,
+                    _STREAM_READY,
+                    bidx,
+                    tag,
+                    group_tid,
+                    3,
+                    self._num_islands,
                 )
                 _record_group_time(
                     timing_records, timing_record, 2, timing_enabled, group_tid
@@ -1200,7 +1239,7 @@ class _IslandRSLaunch:
                         totals = ()
                         for item_word in cutlass.range_constexpr(width):
                             totals += (Float32(0.0), Float32(0.0))
-                        for island in cutlass.range_constexpr(4):
+                        for island in cutlass.range_constexpr(self._num_islands):
                             peer = island * 4 + self._lane
                             source = cute.make_ptr(
                                 Uint32,
@@ -1250,12 +1289,19 @@ class _IslandRSLaunch:
                 tag = first_slice + Uint32(step) + Uint32(1)
                 begin = Int64(step) * span + Int64(bidx) * Int64(_STREAM_WORDS)
                 self._stream_wait(
-                    self_base, _XS_ARRIVED, _STREAM_FINAL, bidx, tag, group_tid, 4
+                    self_base,
+                    _XS_ARRIVED,
+                    _STREAM_FINAL,
+                    bidx,
+                    tag,
+                    group_tid,
+                    4,
+                    self._num_islands,
                 )
                 _record_group_time(
                     timing_records, timing_record, 2, timing_enabled, group_tid
                 )
-                for part in cutlass.range_constexpr(4):
+                for part in cutlass.range_constexpr(self._num_islands):
                     peer = part * 4 + self._lane
                     source = cute.make_ptr(
                         Uint32,
@@ -1308,14 +1354,14 @@ class _IslandRSLaunch:
                     timing_records, timing_record, 6, timing_enabled, group_tid
                 )
                 self._stream_wait(
-                    self_base, _AG_ARRIVED, _STREAM_READY, bidx, tag, group_tid, 4
+                    self_base, _AG_ARRIVED, _STREAM_READY, bidx, tag, group_tid, 4, 4
                 )
                 _record_group_time(
                     timing_records, timing_record, 7, timing_enabled, group_tid
                 )
                 for lane in cutlass.range_constexpr(4):
                     if cutlass.const_expr(lane != self._lane):
-                        for part in cutlass.range_constexpr(4):
+                        for part in cutlass.range_constexpr(self._num_islands):
                             item = Int64(group_tid) * Int64(width)
                             while item < Int64(_STREAM_WORDS):
                                 position = begin + item
@@ -1350,6 +1396,7 @@ class _IslandRSLaunch:
                         _flag_address(base, _AG_ARRIVED, bidx, Int32(self._lane)),
                         generation,
                     )
+            for peer in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(peer != self._island):
                     base = Int64(slabs[peer * 4 + self._lane].toint())
                     _store_relaxed_sys_u32(
@@ -1442,8 +1489,11 @@ class _IslandRSLaunch:
         cute.arch.barrier()
         if tidx == Int32(0):
             _fence_sc_sys()
-            for d in cutlass.range_constexpr(1, _MAX_ISLANDS):
-                partner = (self._island ^ d) * _ISLAND_SIZE + self._lane
+            for d in cutlass.range_constexpr(1, self._num_islands):
+                partner = (
+                    _cross_partner(self._island, d, self._num_islands) * _ISLAND_SIZE
+                    + self._lane
+                )
                 _store_relaxed_sys_u32(
                     _flag_address(
                         Int64(slabs[partner].toint()),
@@ -1453,23 +1503,26 @@ class _IslandRSLaunch:
                     ),
                     generation * Uint32(2),
                 )
-            for d in cutlass.range_constexpr(1, _MAX_ISLANDS):
+            for d in cutlass.range_constexpr(1, self._num_islands):
                 _wait_nosleep(
                     _flag_address(
-                        self_base, _XS_ARRIVED, bidx, Int32(self._island ^ d)
+                        self_base,
+                        _XS_ARRIVED,
+                        bidx,
+                        Int32(_cross_partner(self._island, d, self._num_islands)),
                     ),
                     generation * Uint32(2),
                 )
         cute.arch.barrier()
 
-        # Phase 3: Cross-island PULL (XOR-rotated ld.global.nc.v4, canonical island sum 0..3)
+        # Phase 3: Cross-island PULL (rotated ld.global.nc.v4, canonical island sum 0..num_islands-1)
         # + local output write + XOR-rotated intra-switch push.
         mine_out = out_addr + Int64(self._lane) * qbytes
         idx = start
         while idx < q_v4:
-            loaded = [None, None, None, None]
-            for d in cutlass.range_constexpr(_MAX_ISLANDS):
-                isl = self._island ^ d
+            loaded = [None] * self._num_islands
+            for d in cutlass.range_constexpr(self._num_islands):
+                isl = _cross_partner(self._island, d, self._num_islands)
                 if cutlass.const_expr(isl == self._island):
                     loaded[isl] = ld_global_v4_u32(self_pt + idx * Int64(16))
                 else:
@@ -1479,7 +1532,7 @@ class _IslandRSLaunch:
                         + idx * Int64(16)
                     )
             totals = (Float32(0.0),) * 8
-            for isl in cutlass.range_constexpr(_MAX_ISLANDS):
+            for isl in cutlass.range_constexpr(self._num_islands):
                 totals = _accumulate_payload_words(totals, loaded[isl], 4)
             pk = _pack_payload_words(totals, 4)
             st_global_v4_u32(mine_out + idx * Int64(16), pk[0], pk[1], pk[2], pk[3])
@@ -1584,9 +1637,10 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation,
+            self._num_islands,
         )
 
-        # Phase 2: Local Sw4 4-way reduce -> Cross3 push full quarter into peer.part_off[island * qbytes].
+        # Phase 2: Local Sw4 4-way reduce -> Cross push full quarter into peer.part_off[island * qbytes].
         mine_in = in_addr + Int64(self._lane) * qbytes
         self_st = self_base + stage_offset
         self_pt = self_base + part_offset
@@ -1600,8 +1654,11 @@ class _IslandRSLaunch:
                     w = _ld_cg_v4_u32(self_st + Int64(p) * qbytes + idx * Int64(16))
                 totals = _accumulate_payload_words(totals, w, 4)
             pk = _pack_payload_words(totals, 4)
-            for d in cutlass.range_constexpr(1, _MAX_ISLANDS):
-                partner = (self._island ^ d) * _ISLAND_SIZE + self._lane
+            for d in cutlass.range_constexpr(1, self._num_islands):
+                partner = (
+                    _cross_partner(self._island, d, self._num_islands) * _ISLAND_SIZE
+                    + self._lane
+                )
                 st_global_v4_u32(
                     Int64(slabs[partner].toint())
                     + part_offset
@@ -1630,14 +1687,15 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation * Uint32(2),
+            self._num_islands,
         )
 
-        # Phase 3: Local Cross4 4-way reduce -> Sw4 AG push + own output write.
+        # Phase 3: Local Cross num_islands-way reduce -> Sw4 AG push + own output write.
         mine_out = out_addr + Int64(self._lane) * qbytes
         idx = start
         while idx < q_v4:
             totals = (Float32(0.0),) * 8
-            for isl in cutlass.range_constexpr(_MAX_ISLANDS):
+            for isl in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(isl == self._island):
                     w = ld_global_v4_u32(
                         self_pt + Int64(isl) * qbytes + idx * Int64(16)
@@ -1670,6 +1728,7 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation,
+            self._num_islands,
         )
 
         # Phase 4: Copy 3 received quarters from local L2-coherent final plane -> output.
@@ -1701,7 +1760,7 @@ class _IslandRSLaunch:
         bidx,
         gdim,
     ):
-        """Zero-PCIe-read, zero-extra-VRAM 4-barrier Sw4 x Cross3 RS-AG all-push."""
+        """Zero-PCIe-read, zero-extra-VRAM 4-barrier Sw4 x Cross RS-AG all-push."""
         if data_generation % Uint32(2) != Uint32(0):
             stage_offset += quarter_capacity * Int64(_ISLAND_SIZE * 4)
             part_offset += quarter_capacity * Int64(4)
@@ -1710,7 +1769,7 @@ class _IslandRSLaunch:
         pairs = elements // Int64(2)
         quarter = pairs // Int64(_ISLAND_SIZE)
         qbytes = quarter * Int64(4)
-        sh_v4 = quarter // Int64(16)
+        sh_v4 = quarter // Int64(self._num_islands * 4)
         sbytes = sh_v4 * Int64(16)
         stride = Int64(gdim) * Int64(self._threads)
         start = Int64(bidx) * Int64(self._threads) + Int64(tidx)
@@ -1723,7 +1782,7 @@ class _IslandRSLaunch:
             peer = self._island * _ISLAND_SIZE + dl
             src = in_addr + Int64(dl) * qbytes
             dst = Int64(slabs[peer].toint()) + stage_offset + Int64(self._lane) * qbytes
-            for isl in cutlass.range_constexpr(_MAX_ISLANDS):
+            for isl in cutlass.range_constexpr(self._num_islands):
                 sub = Int64(isl) * sbytes
                 idx = start
                 while idx < sh_v4:
@@ -1741,14 +1800,15 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation,
+            self._num_islands,
         )
 
-        # Phase 2: Local Sw4 4-way reduce + Cross3 RS push directly into peer.part_off[island * sbytes].
+        # Phase 2: Local Sw4 4-way reduce + Cross RS push directly into peer.part_off[island * sbytes].
         mine_in = in_addr + Int64(self._lane) * qbytes
         self_st = self_base + stage_offset
-        for step in cutlass.range_constexpr(_MAX_ISLANDS):
-            d = (step + 1) % 4
-            di = self._island ^ d
+        for step in cutlass.range_constexpr(self._num_islands):
+            d = (step + 1) % self._num_islands
+            di = _cross_partner(self._island, d, self._num_islands)
             peer = di * _ISLAND_SIZE + self._lane
             sub = Int64(di) * sbytes
             dst = (
@@ -1777,16 +1837,17 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation * Uint32(2),
+            self._num_islands,
         )
 
-        # Phase 3: Local Cross4 4-way reduce -> push directly into cross & local peers' final_off + own output.
+        # Phase 3: Local Cross num_islands-way reduce -> push directly into cross & local peers' final_off + own output.
         self_pt = self_base + part_offset
         my_q = Int64(self._lane) * qbytes
         my_sub = Int64(self._island) * sbytes
         idx = start
         while idx < sh_v4:
             totals = (Float32(0.0),) * 8
-            for isl in cutlass.range_constexpr(_MAX_ISLANDS):
+            for isl in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(isl == self._island):
                     w = ld_global_v4_u32(
                         self_pt + Int64(isl) * sbytes + idx * Int64(16)
@@ -1795,8 +1856,11 @@ class _IslandRSLaunch:
                     w = _ld_cg_v4_u32(self_pt + Int64(isl) * sbytes + idx * Int64(16))
                 totals = _accumulate_payload_words(totals, w, 4)
             pk = _pack_payload_words(totals, 4)
-            for d in cutlass.range_constexpr(1, _MAX_ISLANDS):
-                peer = (self._island ^ d) * _ISLAND_SIZE + self._lane
+            for d in cutlass.range_constexpr(1, self._num_islands):
+                peer = (
+                    _cross_partner(self._island, d, self._num_islands) * _ISLAND_SIZE
+                    + self._lane
+                )
                 st_global_v4_u32(
                     Int64(slabs[peer].toint())
                     + final_offset
@@ -1835,11 +1899,12 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation * Uint32(2) + Uint32(1),
+            self._num_islands,
         )
 
-        # Phase 4: Copy 3 cross-received shards from own final_off -> output + push to 3 local Sw4 peers' final_off.
-        for d in cutlass.range_constexpr(1, _MAX_ISLANDS):
-            di = self._island ^ d
+        # Phase 4: Copy cross-received shards from own final_off -> output + push to 3 local Sw4 peers' final_off.
+        for d in cutlass.range_constexpr(1, self._num_islands):
+            di = _cross_partner(self._island, d, self._num_islands)
             sub = Int64(di) * sbytes
             idx = start
             while idx < sh_v4:
@@ -1873,13 +1938,14 @@ class _IslandRSLaunch:
             bidx,
             tidx,
             generation,
+            self._num_islands,
         )
 
         # Phase 5: Copy 3 local-received quarters from own final_off -> output.
         for d in cutlass.range_constexpr(1, _ISLAND_SIZE):
             dl = self._lane ^ d
             q_off = Int64(dl) * qbytes
-            for isl in cutlass.range_constexpr(_MAX_ISLANDS):
+            for isl in cutlass.range_constexpr(self._num_islands):
                 sub = Int64(isl) * sbytes
                 idx = start
                 while idx < sh_v4:
@@ -1914,7 +1980,7 @@ class _IslandRSLaunch:
                 if (
                     Int64(input_ptr.toint()) % Int64(16) == Int64(0)
                     and Int64(output_ptr.toint()) % Int64(16) == Int64(0)
-                    and elements % Int64(128) == Int64(0)
+                    and elements % Int64(self._world_size * 8) == Int64(0)
                 ):
                     self._participate_allpush_rsag_v4(
                         slabs,
@@ -2261,7 +2327,7 @@ class _IslandRSLaunch:
         # Both modes sum island partials in the same order before BF16 conversion.
         if tidx == Int32(0):
             _fence_sc_sys()
-            for j in cutlass.range_constexpr(_MAX_ISLANDS):
+            for j in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(j != self._island):
                     partner = j * _ISLAND_SIZE + self._lane
                     _store_relaxed_sys_u32(
@@ -2273,7 +2339,7 @@ class _IslandRSLaunch:
                         ),
                         generation * Uint32(2),
                     )
-            for j in cutlass.range_constexpr(_MAX_ISLANDS):
+            for j in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(j != self._island):
                     _wait_for(
                         _flag_address(self_base, _XS_ARRIVED, bidx, Int32(j)),
@@ -2298,12 +2364,12 @@ class _IslandRSLaunch:
         index = start
         if cutlass.const_expr(self._cross_island_rsag):
             index += Int64(self._island) * stride
-            cross_stride *= Int64(_MAX_ISLANDS)
+            cross_stride *= Int64(self._num_islands)
         # Read four independent cross_stride positions before consuming peer values.
         # Each block retains the residue classes covered by its arrival flag.
         while index + Int64(3) * cross_stride < mine_length:
             words = ()
-            for p in cutlass.range_constexpr(_ISLAND_SIZE):
+            for p in cutlass.range_constexpr(self._num_islands):
                 partner = p * _ISLAND_SIZE + self._lane
                 partner_part = cute.recast_ptr(
                     cute.make_ptr(
@@ -2319,7 +2385,7 @@ class _IslandRSLaunch:
             for item in cutlass.range_constexpr(4):
                 total_lo = Float32(0.0)
                 total_hi = Float32(0.0)
-                for p in cutlass.range_constexpr(_ISLAND_SIZE):
+                for p in cutlass.range_constexpr(self._num_islands):
                     lo, hi = unpack_bf16x2(words[p * 4 + item])
                     total_lo += lo
                     total_hi += hi
@@ -2352,7 +2418,7 @@ class _IslandRSLaunch:
         while index < mine_length:
             total_lo = Float32(0.0)
             total_hi = Float32(0.0)
-            for j in cutlass.range_constexpr(_MAX_ISLANDS):
+            for j in cutlass.range_constexpr(self._num_islands):
                 partner = j * _ISLAND_SIZE + self._lane
                 partner_part = cute.recast_ptr(
                     cute.make_ptr(
@@ -2394,7 +2460,7 @@ class _IslandRSLaunch:
         if cutlass.const_expr(self._cross_island_rsag):
             if tidx == Int32(0):
                 _fence_sc_sys()
-                for j in cutlass.range_constexpr(_MAX_ISLANDS):
+                for j in cutlass.range_constexpr(self._num_islands):
                     if cutlass.const_expr(j != self._island):
                         partner = j * _ISLAND_SIZE + self._lane
                         _store_relaxed_sys_u32(
@@ -2406,7 +2472,7 @@ class _IslandRSLaunch:
                             ),
                             generation * Uint32(2) + Uint32(1),
                         )
-                for j in cutlass.range_constexpr(_MAX_ISLANDS):
+                for j in cutlass.range_constexpr(self._num_islands):
                     if cutlass.const_expr(j != self._island):
                         _wait_for(
                             _flag_address(self_base, _XS_ARRIVED, bidx, Int32(j)),
@@ -2414,7 +2480,7 @@ class _IslandRSLaunch:
                             self._wait_nanosleep_cycles,
                         )
             cute.arch.barrier()
-            for j in cutlass.range_constexpr(_MAX_ISLANDS):
+            for j in cutlass.range_constexpr(self._num_islands):
                 if cutlass.const_expr(j != self._island):
                     partner = j * _ISLAND_SIZE + self._lane
                     partner_final = cute.recast_ptr(
@@ -2610,7 +2676,8 @@ def get_island_rs_launcher(
         if timing_calls:
             if not local_push or not cross_island_rsag or threads % 128:
                 raise ValueError("group timing requires streaming local-push RSAG")
-            partition = (int(elements) + 31) // 32
+            num_islands = world_size // _ISLAND_SIZE
+            partition = (int(elements) + 8 * num_islands - 1) // (8 * num_islands)
             required_slices = (partition + int(active_blocks) * _STREAM_WORDS - 1) // (
                 int(active_blocks) * _STREAM_WORDS
             )
@@ -2628,6 +2695,11 @@ def get_island_rs_launcher(
             stream=launch_stream,
             owner="PCIe island_rs",
         )
+        padded_slabs = list(slab_addresses)
+        if len(padded_slabs) < _MAX_WORLD_SIZE:
+            padded_slabs.extend(
+                [padded_slabs[-1]] * (_MAX_WORLD_SIZE - len(padded_slabs))
+            )
         raw(
             *(
                 make_ptr(
@@ -2636,7 +2708,7 @@ def get_island_rs_launcher(
                     cute.AddressSpace.gmem,
                     assumed_align=256,
                 )
-                for address in slab_addresses
+                for address in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -2680,13 +2752,15 @@ def _sync3_island(
     bidx: Int32,
     tidx: Int32,
     tag: Uint32,
+    num_islands: cutlass.Constexpr[int] = 4,
 ) -> None:
     cute.arch.barrier()
     if tidx == Int32(0):
         _fence_sc_sys()
-        for d in cutlass.range_constexpr(1, 4):
+        limit = num_islands if cutlass.const_expr(cross) else 4
+        for d in cutlass.range_constexpr(1, limit):
             peer = (
-                ((island ^ d) * 4 + lane)
+                (_cross_partner(island, d, num_islands) * 4 + lane)
                 if cutlass.const_expr(cross)
                 else (island * 4 + (lane ^ d))
             )
@@ -2695,8 +2769,12 @@ def _sync3_island(
                 _flag_address(Int64(slabs[peer].toint()), region, bidx, Int32(sender)),
                 tag,
             )
-        for d in cutlass.range_constexpr(1, 4):
-            w = (island ^ d) if cutlass.const_expr(cross) else (lane ^ d)
+        for d in cutlass.range_constexpr(1, limit):
+            w = (
+                _cross_partner(island, d, num_islands)
+                if cutlass.const_expr(cross)
+                else (lane ^ d)
+            )
             _wait_nosleep(_flag_address(self_base, region, bidx, Int32(w)), tag)
     cute.arch.barrier()
 
@@ -2719,8 +2797,9 @@ def _island_v4_push_full_to_final(
     width: cutlass.Constexpr[int],
     ab: cutlass.Constexpr[int],
     has_addend: cutlass.Constexpr[bool],
+    num_islands: cutlass.Constexpr[int] = 4,
 ) -> None:
-    """Zero-PCIe-read 3-barrier Sw4 x Cross3 full-quarter push into self_base + final_off."""
+    """Zero-PCIe-read 3-barrier Sw4 x Cross(num_islands) full-quarter push into self_base + final_off."""
     q_v4 = Int64(rows * (width // 32))
     qbytes = Int64(rows * (width // 2))
     stride = Int64(ab * 512)
@@ -2750,7 +2829,9 @@ def _island_v4_push_full_to_final(
             else:
                 st_global_v4_u32(dst + idx * Int64(16), w[0], w[1], w[2], w[3])
             idx += stride
-    _sync3_island(slabs, self_base, island, lane, _RS_ARRIVED, False, bidx, tidx, gen)
+    _sync3_island(
+        slabs, self_base, island, lane, _RS_ARRIVED, False, bidx, tidx, gen, num_islands
+    )
 
     mine_in = in_addr + Int64(lane) * qbytes
     mine_add = add_addr + Int64(lane) * qbytes
@@ -2778,8 +2859,8 @@ def _island_v4_push_full_to_final(
                 w = _ld_cg_v4_u32(self_st + Int64(p) * qbytes + idx * Int64(16))
             totals = _accumulate_payload_words(totals, w, 4)
         pk = _pack_payload_words(totals, 4)
-        for d in cutlass.range_constexpr(1, 4):
-            peer = (island ^ d) * 4 + lane
+        for d in cutlass.range_constexpr(1, num_islands):
+            peer = _cross_partner(island, d, num_islands) * 4 + lane
             st_global_v4_u32(
                 Int64(slabs[peer].toint())
                 + part_off
@@ -2799,13 +2880,22 @@ def _island_v4_push_full_to_final(
         )
         idx += stride
     _sync3_island(
-        slabs, self_base, island, lane, _XS_ARRIVED, True, bidx, tidx, gen * Uint32(2)
+        slabs,
+        self_base,
+        island,
+        lane,
+        _XS_ARRIVED,
+        True,
+        bidx,
+        tidx,
+        gen * Uint32(2),
+        num_islands,
     )
 
     idx = start
     while idx < q_v4:
         totals = (Float32(0.0),) * 8
-        for isl in cutlass.range_constexpr(4):
+        for isl in cutlass.range_constexpr(num_islands):
             if cutlass.const_expr(isl == island):
                 w = ld_global_v4_u32(self_pt + Int64(isl) * qbytes + idx * Int64(16))
             else:
@@ -2832,7 +2922,9 @@ def _island_v4_push_full_to_final(
             pk[3],
         )
         idx += stride
-    _sync3_island(slabs, self_base, island, lane, _AG_ARRIVED, False, bidx, tidx, gen)
+    _sync3_island(
+        slabs, self_base, island, lane, _AG_ARRIVED, False, bidx, tidx, gen, num_islands
+    )
 
 
 @cute.jit
@@ -2853,11 +2945,13 @@ def _island_v4_push_rsag_to_final(
     width: cutlass.Constexpr[int],
     ab: cutlass.Constexpr[int],
     has_addend: cutlass.Constexpr[bool],
+    num_islands: cutlass.Constexpr[int] = 4,
 ) -> None:
-    """Zero-PCIe-read, zero-extra-VRAM 4-barrier Sw4 x Cross3 RS-AG push into self_base + final_off."""
+    """Zero-PCIe-read, zero-extra-VRAM 4-barrier Sw4 x Cross(num_islands) RS-AG push into self_base + final_off."""
+    q_v4 = Int64(rows * (width // 32))
     qbytes = Int64(rows * (width // 2))
-    sh_v4 = Int64(rows * (width // 128))
-    sbytes = Int64(rows * (width // 8))
+    sh_v4 = Int64((rows * (width // 32) + num_islands - 1) // num_islands)
+    sbytes = sh_v4 * Int64(16)
     stride = Int64(ab * 512)
     start = Int64(bidx) * Int64(512) + Int64(tidx)
     in_addr = Int64(inp.toint())
@@ -2869,10 +2963,12 @@ def _island_v4_push_rsag_to_final(
         dst = Int64(slabs[peer].toint()) + stage_off + Int64(lane) * qbytes
         src = in_addr + Int64(dl) * qbytes
         asrc = add_addr + Int64(dl) * qbytes
-        for isl in cutlass.range_constexpr(4):
+        for isl in cutlass.range_constexpr(num_islands):
             sub = Int64(isl) * sbytes
+            isl_lim = q_v4 - Int64(isl) * sh_v4
+            cur_v4 = sh_v4 if sh_v4 < isl_lim else isl_lim
             idx = start
-            while idx < sh_v4:
+            while idx < cur_v4:
                 off = sub + idx * Int64(16)
                 w = ld_global_v4_u32(src + off)
                 if cutlass.const_expr(has_addend):
@@ -2890,19 +2986,23 @@ def _island_v4_push_rsag_to_final(
                 else:
                     st_global_v4_u32(dst + off, w[0], w[1], w[2], w[3])
                 idx += stride
-    _sync3_island(slabs, self_base, island, lane, _RS_ARRIVED, False, bidx, tidx, gen)
+    _sync3_island(
+        slabs, self_base, island, lane, _RS_ARRIVED, False, bidx, tidx, gen, num_islands
+    )
 
     mine_in = in_addr + Int64(lane) * qbytes
     mine_add = add_addr + Int64(lane) * qbytes
     self_st = self_base + stage_off
-    for step in cutlass.range_constexpr(4):
-        d = (step + 1) % 4
-        di = island ^ d
+    for step in cutlass.range_constexpr(num_islands):
+        d = (step + 1) % num_islands
+        di = _cross_partner(island, d, num_islands)
         peer = di * 4 + lane
         sub = Int64(di) * sbytes
+        di_lim = q_v4 - Int64(di) * sh_v4
+        cur_v4 = sh_v4 if sh_v4 < di_lim else di_lim
         dst = Int64(slabs[peer].toint()) + part_off + Int64(island) * sbytes
         idx = start
-        while idx < sh_v4:
+        while idx < cur_v4:
             off = sub + idx * Int64(16)
             totals = (Float32(0.0),) * 8
             for p in cutlass.range_constexpr(4):
@@ -2927,24 +3027,35 @@ def _island_v4_push_rsag_to_final(
             st_global_v4_u32(dst + idx * Int64(16), pk[0], pk[1], pk[2], pk[3])
             idx += stride
     _sync3_island(
-        slabs, self_base, island, lane, _XS_ARRIVED, True, bidx, tidx, gen * Uint32(2)
+        slabs,
+        self_base,
+        island,
+        lane,
+        _XS_ARRIVED,
+        True,
+        bidx,
+        tidx,
+        gen * Uint32(2),
+        num_islands,
     )
 
     self_pt = self_base + part_off
     my_q = Int64(lane) * qbytes
     my_sub = Int64(island) * sbytes
+    my_lim = q_v4 - Int64(island) * sh_v4
+    my_v4 = sh_v4 if sh_v4 < my_lim else my_lim
     idx = start
-    while idx < sh_v4:
+    while idx < my_v4:
         totals = (Float32(0.0),) * 8
-        for isl in cutlass.range_constexpr(4):
+        for isl in cutlass.range_constexpr(num_islands):
             if cutlass.const_expr(isl == island):
                 w = ld_global_v4_u32(self_pt + Int64(isl) * sbytes + idx * Int64(16))
             else:
                 w = _ld_cg_v4_u32(self_pt + Int64(isl) * sbytes + idx * Int64(16))
             totals = _accumulate_payload_words(totals, w, 4)
         pk = _pack_payload_words(totals, 4)
-        for d in cutlass.range_constexpr(1, 4):
-            peer = (island ^ d) * 4 + lane
+        for d in cutlass.range_constexpr(1, num_islands):
+            peer = _cross_partner(island, d, num_islands) * 4 + lane
             st_global_v4_u32(
                 Int64(slabs[peer].toint())
                 + final_off
@@ -2987,13 +3098,16 @@ def _island_v4_push_rsag_to_final(
         bidx,
         tidx,
         gen * Uint32(2) + Uint32(1),
+        num_islands,
     )
 
-    for d in cutlass.range_constexpr(1, 4):
-        di = island ^ d
+    for d in cutlass.range_constexpr(1, num_islands):
+        di = _cross_partner(island, d, num_islands)
         sub = Int64(di) * sbytes
+        di_lim = q_v4 - Int64(di) * sh_v4
+        cur_v4 = sh_v4 if sh_v4 < di_lim else di_lim
         idx = start
-        while idx < sh_v4:
+        while idx < cur_v4:
             w = _ld_cg_v4_u32(self_base + final_offset_add(final_off, my_q, sub, idx))
             for ld in cutlass.range_constexpr(1, 4):
                 peer = island * 4 + (lane ^ ld)
@@ -3009,7 +3123,9 @@ def _island_v4_push_rsag_to_final(
                     w[3],
                 )
             idx += stride
-    _sync3_island(slabs, self_base, island, lane, _AG_ARRIVED, False, bidx, tidx, gen)
+    _sync3_island(
+        slabs, self_base, island, lane, _AG_ARRIVED, False, bidx, tidx, gen, num_islands
+    )
 
 
 @cute.jit
@@ -3037,10 +3153,11 @@ def _island_v4_allpush_to_final(
     ab: cutlass.Constexpr[int],
     has_addend: cutlass.Constexpr[bool],
     use_full: cutlass.Constexpr[bool],
+    num_islands: cutlass.Constexpr[int] = 4,
 ) -> None:
     if cutlass.const_expr(use_full):
         qbytes = Int64(rows * (width // 2))
-        if qbytes <= qcap:
+        if qbytes * Int64(num_islands) <= qcap * Int64(4):
             _island_v4_push_full_to_final(
                 slabs,
                 self_base,
@@ -3058,6 +3175,7 @@ def _island_v4_allpush_to_final(
                 width,
                 ab,
                 has_addend,
+                num_islands,
             )
         else:
             _island_v4_push_rsag_to_final(
@@ -3077,6 +3195,7 @@ def _island_v4_allpush_to_final(
                 width,
                 ab,
                 has_addend,
+                num_islands,
             )
     else:
         _island_v4_push_rsag_to_final(
@@ -3096,6 +3215,7 @@ def _island_v4_allpush_to_final(
             width,
             ab,
             has_addend,
+            num_islands,
         )
 
 
@@ -3107,17 +3227,27 @@ _LOCAL_BAR_DONE_OFFSET = _AG_ARRIVED + 116
 
 
 class _IslandV4Norm3584Launch:
-    """Fused TP16 v4 island all-push all-reduce + inline RMSNorm(3584 -> 224) reading straight from L2."""
+    """Fused TP12/TP16 v4 island all-push all-reduce + inline RMSNorm(3584 -> out_cols) reading straight from L2."""
 
     def __init__(
-        self, rank: int, rows: int, active_blocks: int, use_full: bool = True
+        self,
+        rank: int,
+        rows: int,
+        active_blocks: int,
+        use_full: bool = True,
+        world_size: int = _MAX_WORLD_SIZE,
+        out_cols: int = 224,
     ) -> None:
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
         self._ab = int(active_blocks)
         self._use_full = bool(use_full)
+        self._out_cols = int(out_cols)
+        self._out_packs = self._out_cols // 8
         self._threads = 512
         self._warps = 16
 
@@ -3294,6 +3424,7 @@ class _IslandV4Norm3584Launch:
                 self._ab,
                 False,
                 self._use_full,
+                self._num_islands,
             )
 
         if bidx < Int32(max(self._ab, self._rows)):
@@ -3331,39 +3462,56 @@ class _IslandV4Norm3584Launch:
                 ss = _pair_tree_dot_fma_f32(u, u, 16)
             tot = _triton_bfly_reduce_8warps(ss, sh_red, tidx)
             rstd = _triton_rsqrt_3584(tot, eps)
-            if tidx < Int32(28):
+            if tidx < Int32(self._out_packs):
                 begin_pack = Int32(cute.arch.load(begin_ptr, Int32)) // Int32(8)
                 col_pack = begin_pack + tidx
-                x = _ld_cg_v4_u32(row_addr + Int64(col_pack) * Int64(16))
-                wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
-                ow = []
-                for j in cutlass.range_constexpr(4):
-                    xl, xh = unpack_bf16x2(x[j])
-                    wl, wh = unpack_bf16x2(wt[j])
-                    np = pack_f32x2_to_bf16x2(
-                        _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
-                    )
-                    nl, nh = unpack_bf16x2(np)
-                    ow.append(
-                        pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
-                    )
-                st_global_v4_u32(
+                out_addr = (
                     Int64(out.toint())
-                    + (Int64(bidx) * Int64(28) + Int64(tidx)) * Int64(16),
-                    ow[0],
-                    ow[1],
-                    ow[2],
-                    ow[3],
+                    + (Int64(bidx) * Int64(self._out_packs) + Int64(tidx)) * Int64(16)
                 )
+                if col_pack < Int32(448):
+                    x = _ld_cg_v4_u32(row_addr + Int64(col_pack) * Int64(16))
+                    wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
+                    ow = []
+                    for j in cutlass.range_constexpr(4):
+                        xl, xh = unpack_bf16x2(x[j])
+                        wl, wh = unpack_bf16x2(wt[j])
+                        np = pack_f32x2_to_bf16x2(
+                            _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
+                        )
+                        nl, nh = unpack_bf16x2(np)
+                        ow.append(
+                            pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
+                        )
+                    st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
+                else:
+                    wt = ld_global_v4_u32(Int64(weight.toint()) + Int64(tidx) * Int64(16))
+                    ow = []
+                    for j in cutlass.range_constexpr(4):
+                        wl, wh = unpack_bf16x2(wt[j])
+                        ow.append(
+                            pack_f32x2_to_bf16x2(
+                                _mul_rn_f32(Float32(0.0), wl),
+                                _mul_rn_f32(Float32(0.0), wh),
+                            )
+                        )
+                    st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
 
 
 class _IslandV4ResNorm7168Launch:
-    """Fused TP16 v4 island all-push all-reduce + ResidualAdd + RMSNorm(7168) reading straight from L2."""
+    """Fused TP12/TP16 v4 island all-push all-reduce + ResidualAdd + RMSNorm(7168) reading straight from L2."""
 
     def __init__(
-        self, rank: int, rows: int, active_blocks: int, use_full: bool = True
+        self,
+        rank: int,
+        rows: int,
+        active_blocks: int,
+        use_full: bool = True,
+        world_size: int = _MAX_WORLD_SIZE,
     ) -> None:
         self._rank = int(rank)
+        self._world_size = int(world_size)
+        self._num_islands = self._world_size // _ISLAND_SIZE
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
         self._rows = int(rows)
@@ -3556,6 +3704,7 @@ class _IslandV4ResNorm7168Launch:
                 self._ab,
                 False,
                 self._use_full,
+                self._num_islands,
             )
 
         if bidx < Int32(max(self._ab, self._rows)):
@@ -3677,12 +3826,18 @@ def get_island_norm3584_launcher(
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
     use_full: bool | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
+    out_cols: int = 224,
 ) -> Callable[..., None]:
     del device_index
     default_ab = 4
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 15) if use_full is None else bool(use_full)
-    launch = _IslandV4Norm3584Launch(rank, rows, ab, use_full=full)
+    ws = int(world_size)
+    oc = int(out_cols)
+    launch = _IslandV4Norm3584Launch(
+        rank, rows, ab, use_full=full, world_size=ws, out_cols=oc
+    )
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     i32_ph = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
@@ -3702,9 +3857,9 @@ def get_island_norm3584_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_norm3584.bf16",
-            5,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
+            7,
+            (int(rank), int(rows), int(ab), bool(full), ws, oc),
+            labels=("rank", "rows", "active_blocks", "use_full", "world_size", "out_cols"),
         ),
     )
 
@@ -3728,12 +3883,15 @@ def get_island_norm3584_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_norm3584",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (
+            _MAX_WORLD_SIZE - len(slab_addresses)
+        )
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -3780,12 +3938,14 @@ def get_island_resnorm7168_launcher(
     blocks: int = MAX_BLOCKS,
     active_blocks: int | None = None,
     use_full: bool | None = None,
+    world_size: int = _MAX_WORLD_SIZE,
 ) -> Callable[..., None]:
     del device_index
     default_ab = 4 if int(rows) <= 4 else 8
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 8) if use_full is None else bool(use_full)
-    launch = _IslandV4ResNorm7168Launch(rank, rows, ab, use_full=full)
+    ws = int(world_size)
+    launch = _IslandV4ResNorm7168Launch(rank, rows, ab, use_full=full, world_size=ws)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     raw = b12x_compile(
@@ -3808,9 +3968,9 @@ def get_island_resnorm7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_resnorm7168.bf16",
-            5,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
+            6,
+            (int(rank), int(rows), int(ab), bool(full), ws),
+            labels=("rank", "rows", "active_blocks", "use_full", "world_size"),
         ),
     )
 
@@ -3838,12 +3998,15 @@ def get_island_resnorm7168_launcher(
             stream=launch_stream,
             owner="PCIe island_v4_resnorm7168",
         )
+        padded_slabs = tuple(slab_addresses) + (slab_addresses[0],) * (
+            _MAX_WORLD_SIZE - len(slab_addresses)
+        )
         raw(
             *(
                 make_ptr(
                     cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
                 )
-                for a in slab_addresses
+                for a in padded_slabs
             ),
             make_ptr(
                 cutlass.BFloat16,
