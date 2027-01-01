@@ -44,6 +44,8 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
     M16_W2_BASE_SMEM_U32,
     Bvt33DecW1N8FusedSiluKernel,
     Bvt33DecW1N16FusedSiluKernel,
+    Bvt33DecW1N16SplitKKernel,
+    Bvt33DecW1SplitKReduceKernel,
     Bvt33DecW2FusedH128Kernel,
     Bvt33M16W1Fused4WarpKernel,
     Bvt33M16W1Fused8WarpKernel,
@@ -54,16 +56,29 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
 )
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
+    WS_FC1_UNGATED_M96_BASE_SMEM_U32,
+    WS_FC1_UNGATED_M192_BASE_SMEM_U32,
     WS_FC2_BASE_SMEM_U32,
+    WS_FC2_M96_BASE_SMEM_U32,
+    WS_FC2_M192_BASE_SMEM_U32,
     Bvt33CastF32ToBf16Kernel,
     Bvt33WsFc1M128SiluKernel,
+    Bvt33WsFc1UngatedKernel,
     Bvt33WsFc2M128Kernel,
+    Bvt33WsFc2UngatedKernel,
     Bvt33ZeroF32Kernel,
+)
+from b12x.moe._shared.p8.bvt33.ops import (
+    N32K64_DEFAULT_SBITS_PACKED,
+    N32K64_RATE_SBITS_FLAGSHIP,
+    pack_n32k64_rate_sbits,
 )
 from b12x.moe._shared.p8.bvt33.lut import (
     CODEC_CONTRACT_PAIR_E4M3_V1,
+    PAIR8K_DUAL2_RATE_IDS,
     PAIR8K_RATE_ID_NAMES,
     SIGN_XOR_MODES,
+    TILE_LAYOUTS,
     SUPPORTED_ACTIVATIONS,
     build_canonical_pair8k_u16,
     codebook_lut_sha256,
@@ -71,9 +86,13 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 16
+BVT33_COMPILE_VERSION = 39
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
+
+
+def _use_ungated_m96_m192(gated: bool, tile_layout: str) -> bool:
+    return (not bool(gated)) and str(tile_layout) in ("n16k128", "hyb_n32k64")
 
 
 def _pick_n_rep(n_tiles: int, n_routes: int, target_ctas: int) -> int:
@@ -93,20 +112,23 @@ class Bvt33ProgramSpec:
     topk: int
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
+    gated: bool = True
     activation: str = "silu"
     clamp_scale: float = 10.0
     lut_entries: int = 4096
     per_rate_lut: bool = False
     sign_xor_mode: str = "pair_msb"
+    tile_layout: str = "n16k128"
+    rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED
     use_pdl: bool = True
-    use_noalloc: bool = False
+    use_noalloc: bool = True
     dec_w1_pre_expand_x: bool = False
     m16_w2_ctas_per_sm: int = 6
     m16_w2_max_regs: int = 80
     regime0_max_r: int = 48
     regime1_max_m: int = 1024
     m16_w1_8w_min_m: int = 16
-    m16_w1_4w_min_m: int = 32
+    m16_w1_4w_min_m: int = 48
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
     is_bvt33_pair8k: bool = True
@@ -121,14 +143,11 @@ class Bvt33ProgramSpec:
 class Bvt33CompiledPrograms:
     prep_a: object
     route_grp_16: object
-    route_grp_16_zero: object
     route_grp_128: object
     dec_w1_n8: object
     dec_w1_n16: object
     dec_w2_64: object
-    dec_w2_64_nozero: object
     dec_w2_32: object
-    dec_w2_32_nozero: object
     m16_w1_8w: object
     m16_w1_4w: object
     m16_w2: object
@@ -139,6 +158,20 @@ class Bvt33CompiledPrograms:
     cast_f32_accum: object
     reduce_topk: object
     reduce_topk_accum: object
+    dec_w1_n16_splitk: object = None
+    dec_w1_splitk_reduce: object = None
+    route_grp_96: object = None
+    route_grp_192: object = None
+    ws_fc1_m96: object = None
+    ws_fc2_m96: object = None
+    ws_fc1_m192: object = None
+    ws_fc2_m192: object = None
+
+    @property
+    def has_prefill(self) -> bool:
+        return (self.ws_fc1 is not None) or (
+            self.ws_fc1_m96 is not None and self.ws_fc1_m192 is not None
+        )
 
 
 @program_cache
@@ -149,11 +182,14 @@ def _compile_bvt33_bundle(
     topk: int,
     apply_h128_in: bool,
     apply_h128_mid: bool,
+    gated: bool,
     activation: str,
     clamp_scale: float,
     lut_entries: int,
     per_rate_lut: bool,
     sign_xor_mode: str,
+    tile_layout: str,
+    rate_s_bits_packed: int,
     use_pdl: bool,
     use_noalloc: bool,
     dec_w1_pre_expand_x: bool,
@@ -171,24 +207,32 @@ def _compile_bvt33_bundle(
             topk,
             apply_h128_in,
             apply_h128_mid,
+            bool(gated),
             activation,
             float(clamp_scale),
             int(lut_entries),
             bool(per_rate_lut),
             str(sign_xor_mode),
+            str(tile_layout),
+            int(rate_s_bits_packed),
             use_pdl,
             use_noalloc,
             dec_w1_pre_expand_x,
             m16_w2_max_regs,
         )
 
-        def _c(name: str, kern, n_ptrs: int, n_i32: int = 0):
+        def _c(name: str, kern, n_ptrs: int, n_i32: int = 0, ptxas_extra: str = ""):
             max_regs = getattr(kern, "max_rregcount", None)
-            opt = (
-                f"--opt-level 3 --ptxas-options=--maxrregcount={int(max_regs)}"
-                if max_regs is not None
-                else "--opt-level 3"
-            )
+            p_opts = []
+            if max_regs is not None:
+                p_opts.append(f"--maxrregcount={int(max_regs)}")
+            if ptxas_extra:
+                p_opts.append(ptxas_extra)
+            if p_opts:
+                joined = " ".join(p_opts)
+                opt = f"--opt-level 3 --ptxas-options='{joined}'" if " " in joined else f"--opt-level 3 --ptxas-options={joined}"
+            else:
+                opt = "--opt-level 3"
             args = (
                 _fake_ptrs(n_ptrs) + tuple(Int32(0) for _ in range(n_i32)) + (stream,)
             )
@@ -223,20 +267,6 @@ def _compile_bvt33_bundle(
             9,
             1,
         )
-        route_grp_16_zero = _c(
-            "route_grp_16_zero",
-            Bvt32RouteGroupKernel(
-                experts=experts,
-                topk=topk,
-                hidden=hidden,
-                tile_m_shift=4,
-                zero_invalid_routes=True,
-                route_is_fp16=True,
-                use_pdl=use_pdl,
-            ),
-            9,
-            1,
-        )
         dec_w1_n8 = _c(
             "dec_w1_n8",
             Bvt33DecW1N8FusedSiluKernel(
@@ -244,13 +274,16 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             9,
             1,
@@ -262,18 +295,57 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 pre_expand_x=dec_w1_pre_expand_x,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             9,
             2,
         )
+        dec_w1_n16_splitk = None
+        dec_w1_splitk_reduce = None
+        if str(tile_layout) in ("hyb_4x32", "hyb_n32k64"):
+            dec_w1_n16_splitk = _c(
+                "dec_w1_n16_splitk",
+                Bvt33DecW1N16SplitKKernel(
+                    experts=experts,
+                    topk=topk,
+                    hidden=hidden,
+                    inter=intermediate,
+                    gated=gated,
+                    lut_entries=lut_entries,
+                    per_rate_lut=per_rate_lut,
+                    sign_xor_mode=sign_xor_mode,
+                    tile_layout=tile_layout,
+                    pre_expand_x=dec_w1_pre_expand_x,
+                    use_noalloc=use_noalloc,
+                    use_pdl=use_pdl,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                ),
+                8,
+                3,
+            )
+            dec_w1_splitk_reduce = _c(
+                "dec_w1_splitk_reduce",
+                Bvt33DecW1SplitKReduceKernel(
+                    experts=experts,
+                    inter=intermediate,
+                    gated=gated,
+                    activation=activation,
+                    clamp_scale=clamp_scale,
+                    use_pdl=use_pdl,
+                ),
+                4,
+                2,
+            )
         dec_w2_64 = _c(
             "dec_w2_64",
             Bvt33DecW2FusedH128Kernel(
@@ -286,28 +358,10 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                zero_invalid=True,
-            ),
-            8,
-            2,
-        )
-        dec_w2_64_nozero = _c(
-            "dec_w2_64_nozero",
-            Bvt33DecW2FusedH128Kernel(
-                experts=experts,
-                hidden=hidden,
-                inter=intermediate,
-                n_tile=64,
-                out_is_fp16=True,
-                apply_h128=apply_h128_mid,
-                lut_entries=lut_entries,
-                per_rate_lut=per_rate_lut,
-                sign_xor_mode=sign_xor_mode,
-                use_noalloc=use_noalloc,
-                use_pdl=use_pdl,
-                zero_invalid=False,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             8,
             2,
@@ -324,28 +378,10 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                zero_invalid=True,
-            ),
-            8,
-            2,
-        )
-        dec_w2_32_nozero = _c(
-            "dec_w2_32_nozero",
-            Bvt33DecW2FusedH128Kernel(
-                experts=experts,
-                hidden=hidden,
-                inter=intermediate,
-                n_tile=32,
-                out_is_fp16=True,
-                apply_h128=apply_h128_mid,
-                lut_entries=lut_entries,
-                per_rate_lut=per_rate_lut,
-                sign_xor_mode=sign_xor_mode,
-                use_noalloc=use_noalloc,
-                use_pdl=use_pdl,
-                zero_invalid=False,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             8,
             2,
@@ -361,12 +397,15 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=128,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             14,
             1,
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and (str(sign_xor_mode) == "pair_msb_swap" or (int(intermediate) & (int(intermediate) - 1)) != 0)) else ""),
         )
         m16_w1_4w = _c(
             "m16_w1_4w",
@@ -374,17 +413,21 @@ def _compile_bvt33_bundle(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                max_rregcount=128,
+                max_rregcount=(168 if str(tile_layout) == "hyb_n32k64" else 128),
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             14,
             1,
+            ptxas_extra=("-O2" if str(tile_layout) == "hyb_n32k64" else ""),
         )
         m16_w2 = _c(
             "m16_w2",
@@ -395,12 +438,15 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                max_rregcount=int(m16_w2_max_regs),
+                max_rregcount=(max(int(m16_w2_max_regs), 128) if str(tile_layout) == "hyb_n32k64" else int(m16_w2_max_regs)),
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             13,
             1,
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) != "pair_msb_swap") else ""),
         )
         reduce_topk = _c(
             "reduce_topk",
@@ -432,13 +478,10 @@ def _compile_bvt33_bundle(
         progs = [
             prep_a,
             route_grp_16,
-            route_grp_16_zero,
             dec_w1_n8,
             dec_w1_n16,
             dec_w2_64,
-            dec_w2_64_nozero,
             dec_w2_32,
-            dec_w2_32_nozero,
             m16_w1_8w,
             m16_w1_4w,
             m16_w2,
@@ -446,58 +489,162 @@ def _compile_bvt33_bundle(
             reduce_topk_accum,
         ]
         route_grp_128 = None
+        route_grp_96 = None
+        route_grp_192 = None
         ws_fc1 = None
         ws_fc2 = None
+        ws_fc1_m96 = None
+        ws_fc2_m96 = None
+        ws_fc1_m192 = None
+        ws_fc2_m192 = None
         zero_f32 = None
         cast_f32 = None
         cast_f32_accum = None
         if need_prefill:
-            route_grp_128 = _c(
-                "route_grp_128",
-                Bvt32RouteGroupKernel(
-                    experts=experts,
-                    topk=topk,
-                    hidden=hidden,
-                    tile_m_shift=7,
-                    zero_invalid_routes=False,
-                    route_is_fp16=True,
-                    use_pdl=use_pdl,
-                ),
-                9,
-                1,
-            )
-            ws_fc1 = _c(
-                "ws_fc1",
-                Bvt33WsFc1M128SiluKernel(
-                    hidden=hidden,
-                    inter=intermediate,
-                    apply_h128=apply_h128_mid,
-                    activation=activation,
-                    clamp_scale=clamp_scale,
-                    lut_entries=lut_entries,
-                    per_rate_lut=per_rate_lut,
-                    sign_xor_mode=sign_xor_mode,
-                    use_noalloc=use_noalloc,
-                    use_pdl=use_pdl,
-                ),
-                14,
-                1,
-            )
-            ws_fc2 = _c(
-                "ws_fc2",
-                Bvt33WsFc2M128Kernel(
-                    hidden=hidden,
-                    inter=intermediate,
-                    topk=topk,
-                    lut_entries=lut_entries,
-                    per_rate_lut=per_rate_lut,
-                    sign_xor_mode=sign_xor_mode,
-                    use_noalloc=use_noalloc,
-                    use_pdl=use_pdl,
-                ),
-                14,
-                1,
-            )
+            if _use_ungated_m96_m192(gated, tile_layout):
+                ungated_sets = {}
+                for tm in (96, 192):
+                    rg_t = _c(
+                        f"route_grp_{tm}",
+                        Bvt32RouteGroupKernel(
+                            experts=experts,
+                            topk=topk,
+                            hidden=hidden,
+                            tile_m=tm,
+                            zero_invalid_routes=False,
+                            route_is_fp16=True,
+                            use_pdl=use_pdl,
+                        ),
+                        9,
+                        1,
+                    )
+                    # Note: CUDA 13.2 ptxas -O2 miscompiles M192 hyb_n32k64 rate=7;
+                    # default -O3 is zero-spill on hash_msb_d2 (inter % 128 == 0), and
+                    # --register-usage-level=2 eliminates FC1 stack spills on pair_msb_swap
+                    # and inter % 128 != 0 tail-64 builds with full 6-rate parity.
+                    fc1_t = _c(
+                        f"ws_fc1_ungated_m{tm}",
+                        Bvt33WsFc1UngatedKernel(
+                            hidden=hidden,
+                            inter=intermediate,
+                            tile_m=tm,
+                            apply_h128=apply_h128_mid,
+                            activation=activation,
+                            clamp_scale=clamp_scale,
+                            lut_entries=lut_entries,
+                            per_rate_lut=per_rate_lut,
+                            sign_xor_mode=sign_xor_mode,
+                            tile_layout=tile_layout,
+                            use_noalloc=use_noalloc,
+                            use_pdl=use_pdl,
+                            max_rregcount=128,
+                            rate_s_bits_packed=rate_s_bits_packed,
+                        ),
+                        14,
+                        1,
+                        ptxas_extra=(
+                            "--register-usage-level=2"
+                            if (
+                                str(tile_layout) == "hyb_n32k64"
+                                and (
+                                    str(sign_xor_mode) == "pair_msb_swap"
+                                    or (int(intermediate) % 128) != 0
+                                )
+                            )
+                            else ""
+                        ),
+                    )
+                    fc2_t = _c(
+                        f"ws_fc2_m{tm}",
+                        Bvt33WsFc2UngatedKernel(
+                            hidden=hidden,
+                            inter=intermediate,
+                            topk=topk,
+                            tile_m=tm,
+                            lut_entries=lut_entries,
+                            per_rate_lut=per_rate_lut,
+                            sign_xor_mode=sign_xor_mode,
+                            tile_layout=tile_layout,
+                            use_noalloc=use_noalloc,
+                            use_pdl=use_pdl,
+                            max_rregcount=128,
+                            rate_s_bits_packed=rate_s_bits_packed,
+                        ),
+                        14,
+                        1,
+                    )
+                    ungated_sets[tm] = (rg_t, fc1_t, fc2_t)
+                    progs.extend([rg_t, fc1_t, fc2_t])
+                route_grp_96, ws_fc1_m96, ws_fc2_m96 = ungated_sets[96]
+                route_grp_192, ws_fc1_m192, ws_fc2_m192 = ungated_sets[192]
+            else:
+                route_grp_128 = _c(
+                    "route_grp_128",
+                    Bvt32RouteGroupKernel(
+                        experts=experts,
+                        topk=topk,
+                        hidden=hidden,
+                        tile_m_shift=7,
+                        zero_invalid_routes=False,
+                        route_is_fp16=True,
+                        use_pdl=use_pdl,
+                    ),
+                    9,
+                    1,
+                )
+                ws_fc1 = _c(
+                    "ws_fc1",
+                    Bvt33WsFc1M128SiluKernel(
+                        hidden=hidden,
+                        inter=intermediate,
+                        apply_h128=apply_h128_mid,
+                        gated=gated,
+                        activation=activation,
+                        clamp_scale=clamp_scale,
+                        lut_entries=lut_entries,
+                        per_rate_lut=per_rate_lut,
+                        sign_xor_mode=sign_xor_mode,
+                        tile_layout=tile_layout,
+                        use_noalloc=use_noalloc,
+                        use_pdl=use_pdl,
+                        rate_s_bits_packed=rate_s_bits_packed,
+                    ),
+                    14,
+                    1,
+                    ptxas_extra=(
+                        (
+                            "--register-usage-level=2"
+                            if int(lut_entries) >= 4096
+                            else "-O2"
+                        )
+                        if (
+                            str(tile_layout) == "hyb_n32k64"
+                            and (
+                                str(sign_xor_mode) == "pair_msb_swap"
+                                or (int(intermediate) % 128) != 0
+                            )
+                        )
+                        else ""
+                    ),
+                )
+                ws_fc2 = _c(
+                    "ws_fc2",
+                    Bvt33WsFc2M128Kernel(
+                        hidden=hidden,
+                        inter=intermediate,
+                        topk=topk,
+                        lut_entries=lut_entries,
+                        per_rate_lut=per_rate_lut,
+                        sign_xor_mode=sign_xor_mode,
+                        tile_layout=tile_layout,
+                        use_noalloc=use_noalloc,
+                        use_pdl=use_pdl,
+                        rate_s_bits_packed=rate_s_bits_packed,
+                    ),
+                    14,
+                    1,
+                )
+                progs.extend([route_grp_128, ws_fc1, ws_fc2])
             zero_f32 = _c(
                 "zero_f32",
                 Bvt33ZeroF32Kernel(hidden=hidden, use_pdl=use_pdl),
@@ -524,32 +671,37 @@ def _compile_bvt33_bundle(
                 2,
                 2,
             )
-            progs.extend(
-                [route_grp_128, ws_fc1, ws_fc2, zero_f32, cast_f32, cast_f32_accum]
-            )
+            progs.extend([zero_f32, cast_f32, cast_f32_accum])
 
     bundle = Bvt33CompiledPrograms(
         prep_a=prep_a,
         route_grp_16=route_grp_16,
-        route_grp_16_zero=route_grp_16_zero,
         route_grp_128=route_grp_128,
+        route_grp_96=route_grp_96,
+        route_grp_192=route_grp_192,
         dec_w1_n8=dec_w1_n8,
         dec_w1_n16=dec_w1_n16,
+        dec_w1_n16_splitk=dec_w1_n16_splitk,
+        dec_w1_splitk_reduce=dec_w1_splitk_reduce,
         dec_w2_64=dec_w2_64,
-        dec_w2_64_nozero=dec_w2_64_nozero,
         dec_w2_32=dec_w2_32,
-        dec_w2_32_nozero=dec_w2_32_nozero,
         m16_w1_8w=m16_w1_8w,
         m16_w1_4w=m16_w1_4w,
         m16_w2=m16_w2,
         ws_fc1=ws_fc1,
         ws_fc2=ws_fc2,
+        ws_fc1_m96=ws_fc1_m96,
+        ws_fc2_m96=ws_fc2_m96,
+        ws_fc1_m192=ws_fc1_m192,
+        ws_fc2_m192=ws_fc2_m192,
         zero_f32=zero_f32,
         cast_f32=cast_f32,
         cast_f32_accum=cast_f32_accum,
         reduce_topk=reduce_topk,
         reduce_topk_accum=reduce_topk_accum,
     )
+    if dec_w1_n16_splitk is not None:
+        progs.extend([dec_w1_n16_splitk, dec_w1_splitk_reduce])
     return attach_programs(bundle, *progs)
 
 
@@ -563,11 +715,14 @@ def compile_bvt33_programs(
         spec.topk,
         spec.apply_h128_in,
         spec.apply_h128_mid,
+        spec.gated,
         spec.activation,
         spec.clamp_scale,
         spec.lut_entries,
         spec.per_rate_lut,
         spec.sign_xor_mode,
+        spec.tile_layout,
+        spec.rate_s_bits_packed,
         spec.use_pdl,
         spec.use_noalloc,
         spec.dec_w1_pre_expand_x,
@@ -628,6 +783,7 @@ def _bvt33_scratch_layout(
     alloc("d_tile_off", max_tiles * 4)
     alloc("d_tile_cnt", max_tiles * 4)
     alloc("d_meta", 16 * 4)
+    alloc("d_w1_splitk", min(R, 16) * 4 * 2 * I * 4)
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
@@ -672,18 +828,20 @@ class Bvt33Pair8kNativeTPMoE:
         topk: int,
         hidden: int,
         intermediate: int,
+        gated: bool | None = None,
         activation: str | None = None,
         swiglu_limit: float = 10.0,
         sign_xor_mode: str | None = None,
+        tile_layout: str | None = None,
         use_pdl: bool = True,
-        use_noalloc: bool = False,
+        use_noalloc: bool = True,
         dec_w1_pre_expand_x: bool = False,
         m16_w2_ctas_per_sm: int = 6,
         m16_w2_max_regs: int = 80,
         regime0_max_r: int = 48,
         regime1_max_m: int = 1024,
         m16_w1_8w_min_m: int = 16,
-        m16_w1_4w_min_m: int = 32,
+        m16_w1_4w_min_m: int = 48,
         deterministic_prefill: bool = False,
     ):
         self.layer = int(layer)
@@ -710,6 +868,19 @@ class Bvt33Pair8kNativeTPMoE:
                 f"Bvt33Pair8kNativeTPMoE activation conflict: metadata={meta_act!r} != arg={arg_act!r}"
             )
         self.activation = arg_act or meta_act or "silu"
+        if gated is not None:
+            self.gated = bool(gated)
+        elif "gated" in metadata:
+            self.gated = str(metadata["gated"]).strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        elif self.activation == "clamped_relu2":
+            self.gated = False
+        else:
+            w1s = tensors["w1_row_scales"]
+            self.gated = int(w1s.shape[-1]) != int(intermediate)
         if self.activation not in SUPPORTED_ACTIVATIONS:
             extra = (
                 " (ungated 'relu2' is not supported on Bvt33's 2*I gated W1 path; use 'gated_relu2')"
@@ -734,10 +905,10 @@ class Bvt33Pair8kNativeTPMoE:
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE requires 512 <= hidden <= 8192 and hidden % 128 == 0, got {self.hidden}"
             )
-        if not (128 <= self.intermediate <= 4096 and self.intermediate % 128 == 0):
+        if not (128 <= self.intermediate <= 4096 and self.intermediate % 64 == 0):
             raise ValueError(
                 "Bvt33Pair8kNativeTPMoE requires 128 <= intermediate <= 4096 and "
-                f"intermediate % 128 == 0, got {self.intermediate}"
+                f"intermediate % 64 == 0, got {self.intermediate}"
             )
         if not (1 <= self.topk <= self.experts):
             raise ValueError(
@@ -806,14 +977,6 @@ class Bvt33Pair8kNativeTPMoE:
             tensors["w2_row_scales"].to(device=dev, dtype=torch.float16).contiguous()
         )
 
-        w1_rates = validate_pair8k_expert_rates(
-            self.w1_expert_rates, label="w1_expert_rates"
-        )
-        w2_rates = validate_pair8k_expert_rates(
-            self.w2_expert_rates, label="w2_expert_rates"
-        )
-        active_rates = tuple(sorted(set(w1_rates) | set(w2_rates)))
-
         lut_meta: dict[str, object] = {}
         if "lut" in metadata:
             raw_lut_meta = metadata["lut"]
@@ -856,6 +1019,62 @@ class Bvt33Pair8kNativeTPMoE:
             )
         self.sign_xor_mode = resolved_xor
 
+        self.tile_layout = str(
+            tile_layout
+            if tile_layout is not None
+            else metadata.get("tile_layout", "n16k128")
+        ).strip()
+        if self.tile_layout not in TILE_LAYOUTS:
+            raise ValueError(
+                f"Unsupported tile_layout={self.tile_layout!r}; expected one of {sorted(TILE_LAYOUTS)}"
+            )
+        if self.tile_layout != "hyb_n32k64" and (self.intermediate % 128) != 0:
+            raise ValueError(
+                f"tile_layout={self.tile_layout!r} requires intermediate % 128 == 0, got {self.intermediate}"
+            )
+        if self.tile_layout == "hyb_n32k64" and resolved_xor not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                f"tile_layout='hyb_n32k64' requires explicit sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'); "
+                f"got {resolved_xor!r} (do NOT overload 'pair_msb')"
+            )
+        self.rate_s_bits = N32K64_RATE_SBITS_FLAGSHIP
+        self.rate_s_bits_packed = N32K64_DEFAULT_SBITS_PACKED
+        if self.tile_layout == "hyb_n32k64":
+            def _parse_int_seq(key: str):
+                raw = metadata.get(key)
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    return None
+                val = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(val, (list, tuple)):
+                    raise ValueError(f"metadata[{key!r}] must be a list/tuple of ints; got {val!r}")
+                return tuple(int(x) for x in val)
+
+            hdr_rate_ids = _parse_int_seq("rate_ids")
+            if hdr_rate_ids is not None and hdr_rate_ids != (0, 1, 3, 5, 6, 7):
+                raise ValueError(
+                    f"tile_layout='hyb_n32k64' requires rate_ids=(0, 1, 3, 5, 6, 7); got {hdr_rate_ids}"
+                )
+            hdr_k_step = _parse_int_seq("rate_k_step")
+            if hdr_k_step is not None and hdr_k_step != (3, 4, 5, 6, 7, 8):
+                raise ValueError(
+                    f"tile_layout='hyb_n32k64' requires rate_k_step=(3, 4, 5, 6, 7, 8); got {hdr_k_step}"
+                )
+            hdr_s_bits = _parse_int_seq("rate_s_bits")
+            self.rate_s_bits = (
+                tuple(hdr_s_bits) if hdr_s_bits is not None else N32K64_RATE_SBITS_FLAGSHIP
+            )
+            self.rate_s_bits_packed = pack_n32k64_rate_sbits(self.rate_s_bits)
+        allow_dual2 = (resolved_xor == "hyb_octant_dual2") or (
+            self.tile_layout in ("hyb_4x32", "hyb_n32k64") and resolved_xor == "pair_msb_swap"
+        )
+        w1_rates = validate_pair8k_expert_rates(
+            self.w1_expert_rates, label="w1_expert_rates", allow_dual2=allow_dual2
+        )
+        w2_rates = validate_pair8k_expert_rates(
+            self.w2_expert_rates, label="w2_expert_rates", allow_dual2=allow_dual2
+        )
+        active_rates = tuple(sorted(set(w1_rates) | set(w2_rates)))
+
         lut_tensor_name = str(lut_meta.get("tensor_name", "")).strip()
         lut_raw = None
         for cand in (
@@ -883,6 +1102,12 @@ class Bvt33Pair8kNativeTPMoE:
                 f"metadata lut.num_luts={lut_meta['num_luts']} != tensor num_luts={num_luts}"
             )
         self.lut_entries = int(lut_entries)
+        dual2_rates = sorted(set(active_rates) & PAIR8K_DUAL2_RATE_IDS)
+        if dual2_rates and self.lut_entries < 4096:
+            raise ValueError(
+                f"Dual-plane rates {dual2_rates} require lut_entries >= 4096; "
+                f"got lut_entries={self.lut_entries}"
+            )
         self.num_luts = int(num_luts)
         self.per_rate_lut = self.num_luts > 1
         self.codebook_lut_sha256 = codebook_lut_sha256(
@@ -899,6 +1124,19 @@ class Bvt33Pair8kNativeTPMoE:
 
         # Enforce SM120 99 KiB SMEM ceiling derived from the exact kernel SMEM layouts.
         lut_u32 = self.lut_entries // 2
+        ws_smem_u32 = (
+            (
+                WS_FC1_UNGATED_M96_BASE_SMEM_U32 + lut_u32,
+                WS_FC2_M96_BASE_SMEM_U32 + lut_u32,
+                WS_FC1_UNGATED_M192_BASE_SMEM_U32 + lut_u32,
+                WS_FC2_M192_BASE_SMEM_U32 + lut_u32,
+            )
+            if _use_ungated_m96_m192(self.gated, self.tile_layout)
+            else (
+                WS_FC1_BASE_SMEM_U32 + lut_u32,
+                WS_FC2_BASE_SMEM_U32 + lut_u32,
+            )
+        )
         max_smem_bytes = (
             max(
                 dec_w1_n8_smem_u32(self.hidden, self.lut_entries),
@@ -909,8 +1147,7 @@ class Bvt33Pair8kNativeTPMoE:
                 M16_W1_4W_BASE_SMEM_U32 + lut_u32,
                 M16_W1_8W_BASE_SMEM_U32 + lut_u32,
                 M16_W2_BASE_SMEM_U32 + lut_u32,
-                WS_FC1_BASE_SMEM_U32 + lut_u32,
-                WS_FC2_BASE_SMEM_U32 + lut_u32,
+                *ws_smem_u32,
             )
             * 4
         )
@@ -943,11 +1180,14 @@ class Bvt33Pair8kNativeTPMoE:
             topk=self.topk,
             apply_h128_in=self.apply_h128_in,
             apply_h128_mid=self.apply_h128_mid,
+            gated=self.gated,
             activation=self.activation,
             clamp_scale=self.clamp_scale,
             lut_entries=self.lut_entries,
             per_rate_lut=self.per_rate_lut,
             sign_xor_mode=self.sign_xor_mode,
+            tile_layout=self.tile_layout,
+            rate_s_bits_packed=self.rate_s_bits_packed,
             use_pdl=self.use_pdl,
             use_noalloc=self.use_noalloc,
             dec_w1_pre_expand_x=self.dec_w1_pre_expand_x,
@@ -1008,7 +1248,7 @@ class Bvt33Pair8kNativeTPMoE:
         self, tokens: int, *, force_prefill: bool = False
     ) -> Bvt33CompiledPrograms:
         need_prefill = bool(force_prefill) or (int(tokens) > self.regime1_max_m)
-        if self._compiled is None or (need_prefill and self._compiled.ws_fc1 is None):
+        if self._compiled is None or (need_prefill and not self._compiled.has_prefill):
             ordinal = int(self.device.index) if self.device.index is not None else 0
             req_toks = max(
                 int(tokens),
@@ -1075,6 +1315,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
+        force_dec_split_k: int = 0,
     ) -> torch.Tensor:
         validate_reserve_sms(reserve_sms)
         M = int(topk_ids.shape[0])
@@ -1170,7 +1411,7 @@ class Bvt33Pair8kNativeTPMoE:
 
             if regime == 0:
                 p_act = _ptr(v("d_act_raw"))
-                if force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16):
+                if self.tile_layout not in ("hyb_4x32", "hyb_n32k64") and (force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16)):
                     # M=1..2 (R<=16): N=8 maximizes CTA wave balance across mixed rates
                     progs.dec_w1_n8(
                         p_w1c,
@@ -1186,29 +1427,67 @@ class Bvt33Pair8kNativeTPMoE:
                         stream,
                     )
                 else:
-                    # M=3..6 (R=24..48): N=16 rep=1 beats N=8 by -10% on GB202
                     rep_w1 = int(force_dec_n_rep) if force_dec_n_rep > 0 else 1
-                    progs.dec_w1_n16(
-                        p_w1c,
-                        p_w1o,
-                        p_w1r,
-                        p_w1s,
-                        p_lut,
-                        p_pa,
-                        p_sf,
-                        p_ids,
-                        p_act,
-                        Int32(R),
-                        Int32(rep_w1),
-                        stream,
-                    )
+                    split_k_w1 = int(force_dec_split_k)
+                    if split_k_w1 <= 0 and self.tile_layout in ("hyb_4x32", "hyb_n32k64") and R <= 16 and rep_w1 == 1:
+                        gx = (self.intermediate + 31) // 32
+                        if self.tile_layout == "hyb_n32k64" and (self.hidden // 64) >= 8:
+                            # Fill 1 wave (<= 5 CTAs/SM) to eliminate tail waves!
+                            if gx * R * 4 <= eff_sms * 5:
+                                split_k_w1 = 4
+                            elif gx * R * 2 <= eff_sms * 5:
+                                split_k_w1 = 2
+                            else:
+                                split_k_w1 = 1
+                        elif gx * R < eff_sms:
+                            split_k_w1 = 4 if (gx * R * 2 < eff_sms and (self.hidden // 64) >= 8) else 2
+                        else:
+                            split_k_w1 = 1
+                    if split_k_w1 > 1 and progs.dec_w1_n16_splitk is not None and R <= 16:
+                        p_sk = _ptr(v("d_w1_splitk"))
+                        progs.dec_w1_n16_splitk(
+                            p_w1c,
+                            p_w1o,
+                            p_w1r,
+                            p_lut,
+                            p_pa,
+                            p_sf,
+                            p_ids,
+                            p_sk,
+                            Int32(R),
+                            Int32(rep_w1),
+                            Int32(min(split_k_w1, 4)),
+                            stream,
+                        )
+                        progs.dec_w1_splitk_reduce(
+                            p_sk,
+                            p_w1s,
+                            p_ids,
+                            p_act,
+                            Int32(R),
+                            Int32(min(split_k_w1, 4)),
+                            stream,
+                        )
+                    else:
+                        progs.dec_w1_n16(
+                            p_w1c,
+                            p_w1o,
+                            p_w1r,
+                            p_w1s,
+                            p_lut,
+                            p_pa,
+                            p_sf,
+                            p_ids,
+                            p_act,
+                            Int32(R),
+                            Int32(rep_w1),
+                            stream,
+                        )
 
                 n64_tiles = self.hidden // 64
-                w2_32 = progs.dec_w2_32 if per_route_out else progs.dec_w2_32_nozero
-                w2_64 = progs.dec_w2_64 if per_route_out else progs.dec_w2_64_nozero
-                if force_dec_n_rep <= 0 and R <= 16:
-                    # M=1 (R<=16): n_tile=32 maximizes CTA occupancy across SM120 SMs (especially under EP)
-                    w2_32(
+                if force_dec_n_rep <= 0 and R <= 8:
+                    # M=1 (R=8): n_tile=32 gives 1,280 CTAs <= 1,504 (8 CTAs/SM -> 1 full wave)
+                    progs.dec_w2_32(
                         p_w2c,
                         p_w2o,
                         p_w2r,
@@ -1222,13 +1501,12 @@ class Bvt33Pair8kNativeTPMoE:
                         stream,
                     )
                 else:
-                    # Under high-R EP-sparse Regime 0 (R>48), rep=1 avoids under-occupying SMs when most slots are -1.
                     rep_w2 = (
                         int(force_dec_n_rep)
                         if force_dec_n_rep > 0
-                        else (1 if R > 48 else _pick_n_rep(n64_tiles, R, eff_sms * 6))
+                        else _pick_n_rep(n64_tiles, R, eff_sms * 6)
                     )
-                    w2_64(
+                    progs.dec_w2_64(
                         p_w2c,
                         p_w2o,
                         p_w2r,
@@ -1250,8 +1528,7 @@ class Bvt33Pair8kNativeTPMoE:
                     _ptr(v("d_meta")),
                 )
                 p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
-                rg16 = progs.route_grp_16_zero if per_route_out else progs.route_grp_16
-                rg16(
+                progs.route_grp_16(
                     p_ids,
                     p_w1r,
                     p_stok,
@@ -1264,10 +1541,9 @@ class Bvt33Pair8kNativeTPMoE:
                     Int32(M),
                     stream,
                 )
-                # Empirically optimal GB202 schedule: 8W beats 4W on M in [m16_w1_8w_min_m, m16_w1_4w_min_m); 4W wins elsewhere
-                use_4w = (force_m16_w1 == "4w") or (
-                    force_m16_w1 == ""
-                    and (M < self.m16_w1_8w_min_m or M >= self.m16_w1_4w_min_m)
+                # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
+                use_4w = (not self.gated) or (force_m16_w1 == "4w") or (
+                    force_m16_w1 == "" and (M < self.m16_w1_8w_min_m or M >= self.m16_w1_4w_min_m)
                 )
                 if use_4w:
                     progs.m16_w1_4w(
@@ -1354,7 +1630,34 @@ class Bvt33Pair8kNativeTPMoE:
                 )
                 p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
                 p_acc = _ptr(v("d_accum_f32"))
-                progs.route_grp_128(
+                if progs.ws_fc1 is not None:
+                    rg_ws = progs.route_grp_128
+                    k_ws_fc1 = progs.ws_fc1
+                    k_ws_fc2 = progs.ws_fc2
+                    ws_fc1_ctas = Int32(eff_sms)
+                    ws_fc2_ctas = Int32(eff_sms * 2)
+                elif M * self.topk <= self.experts * (
+                    144 if self.tile_layout == "hyb_n32k64" else 96
+                ):
+                    rg_ws = progs.route_grp_96
+                    k_ws_fc1 = progs.ws_fc1_m96
+                    k_ws_fc2 = progs.ws_fc2_m96
+                    lut_u32 = self.lut_entries // 2
+                    m96_fc1_2cta = (
+                        (WS_FC1_UNGATED_M96_BASE_SMEM_U32 + lut_u32) * 4 + 1024
+                    ) * 2 <= _SM120_MAX_SMEM_BYTES
+                    m96_fc2_2cta = (
+                        (WS_FC2_M96_BASE_SMEM_U32 + lut_u32) * 4 + 1024
+                    ) * 2 <= _SM120_MAX_SMEM_BYTES
+                    ws_fc1_ctas = Int32(eff_sms * 2 if m96_fc1_2cta else eff_sms)
+                    ws_fc2_ctas = Int32(eff_sms * 2 if m96_fc2_2cta else eff_sms)
+                else:
+                    rg_ws = progs.route_grp_192
+                    k_ws_fc1 = progs.ws_fc1_m192
+                    k_ws_fc2 = progs.ws_fc2_m192
+                    ws_fc1_ctas = Int32(eff_sms)
+                    ws_fc2_ctas = Int32(eff_sms)
+                rg_ws(
                     p_ids,
                     p_w1r,
                     p_stok,
@@ -1368,7 +1671,7 @@ class Bvt33Pair8kNativeTPMoE:
                     stream,
                 )
                 progs.zero_f32(p_acc, Int32(M), Int32(eff_sms), stream)
-                progs.ws_fc1(
+                k_ws_fc1(
                     p_w1c,
                     p_w1o,
                     p_w1r,
@@ -1383,10 +1686,10 @@ class Bvt33Pair8kNativeTPMoE:
                     p_meta,
                     p_ia,
                     p_isf,
-                    Int32(eff_sms),
+                    ws_fc1_ctas,
                     stream,
                 )
-                progs.ws_fc2(
+                k_ws_fc2(
                     p_w2c,
                     p_w2o,
                     p_w2r,
@@ -1401,7 +1704,7 @@ class Bvt33Pair8kNativeTPMoE:
                     p_tcnt,
                     p_meta,
                     p_acc,
-                    Int32(eff_sms * 2),
+                    ws_fc2_ctas,
                     stream,
                 )
                 caster = progs.cast_f32_accum if accumulate_output else progs.cast_f32
@@ -1519,6 +1822,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
+        force_dec_split_k: int = 0,
     ) -> torch.Tensor:
         del config
         validate_reserve_sms(reserve_sms)

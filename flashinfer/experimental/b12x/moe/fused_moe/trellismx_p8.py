@@ -1637,7 +1637,7 @@ def attach_trellismx_p8_runtime(
     rt_activation = str(getattr(runtime, "activation", "silu"))
     if is_general_bvt:
         _require(
-            rt_activation in ("silu", "gated_relu2")
+            rt_activation in ("silu", "situ", "gated_relu2", "clamped_relu2")
             and rt_activation == experts.plan.activation.nonlinearity,
             f"the P8 runtime's activation={rt_activation!r} does not match the "
             f"bundle's {experts.plan.activation.nonlinearity!r}",

@@ -399,7 +399,7 @@ def b3_st_global_f16_from_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -
     llvm.inline_asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.global.b16 [$0], h; }",
+        "{ .reg .f32 c; .reg .b16 h; min.f32 c, $1, 0f477FE000; max.f32 c, c, 0fC77FE000; cvt.rn.f16.f32 h, c; st.global.b16 [$0], h; }",
         "l,f",
         has_side_effects=True,
         is_align_stack=False,
@@ -1093,6 +1093,24 @@ def b3_pack_f32x2_to_h2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def b3_pack_f32x2_to_h2_sat(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
+    """Pack two FP32 values to FP16x2 saturated to [-65504, 65504] (no +/-Inf, BVT4-008)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 c1, c2; min.f32 c1, $1, 0f477FE000; max.f32 c1, c1, 0fC77FE000; min.f32 c2, $2, 0f477FE000; max.f32 c2, c2, 0fC77FE000; cvt.rn.f16x2.f32 $0, c2, c1; }",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def b3_pack_f32x2_to_bf16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.inline_asm(
@@ -1485,6 +1503,86 @@ def b3_had128_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: In
             v2 = v2 + o2
             v3 = v3 + o3
     inv = Float32(0.08838834764831844)
+    return v0 * inv, v1 * inv, v2 * inv, v3 * inv
+
+
+@cute.jit
+def b3_had64_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
+    """Exact orthogonal FWHT-64 across each 16-lane half-warp (lanes 0..15 and 16..31 independently)."""
+    a0 = v0 + v1
+    a1 = v0 - v1
+    a2 = v2 + v3
+    a3 = v2 - v3
+    v0 = a0 + a2
+    v1 = a1 + a3
+    v2 = a0 - a2
+    v3 = a1 - a3
+    for mask in cutlass.range_constexpr(4):
+        m = 1 << mask
+        o0 = b3_shfl_xor_f32(v0, m)
+        o1 = b3_shfl_xor_f32(v1, m)
+        o2 = b3_shfl_xor_f32(v2, m)
+        o3 = b3_shfl_xor_f32(v3, m)
+        if (lane & Int32(m)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+    inv = Float32(0.125)
+    return v0 * inv, v1 * inv, v2 * inv, v3 * inv
+
+
+@cute.jit
+def b3_had128_or_64_warp4(
+    v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32, is_full_128
+):
+    """Shared 4-stage butterfly + single conditional mask=16 stage: exact FWHT-128 if is_full_128 else FWHT-64."""
+    a0 = v0 + v1
+    a1 = v0 - v1
+    a2 = v2 + v3
+    a3 = v2 - v3
+    v0 = a0 + a2
+    v1 = a1 + a3
+    v2 = a0 - a2
+    v3 = a1 - a3
+    for mask in cutlass.range_constexpr(4):
+        m = 1 << mask
+        o0 = b3_shfl_xor_f32(v0, m)
+        o1 = b3_shfl_xor_f32(v1, m)
+        o2 = b3_shfl_xor_f32(v2, m)
+        o3 = b3_shfl_xor_f32(v3, m)
+        if (lane & Int32(m)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+    inv = Float32(0.125)
+    if is_full_128:
+        o0 = b3_shfl_xor_f32(v0, 16)
+        o1 = b3_shfl_xor_f32(v1, 16)
+        o2 = b3_shfl_xor_f32(v2, 16)
+        o3 = b3_shfl_xor_f32(v3, 16)
+        if (lane & Int32(16)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+        inv = Float32(0.08838834764831845)
     return v0 * inv, v1 * inv, v2 * inv, v3 * inv
 
 
