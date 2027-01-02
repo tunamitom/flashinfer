@@ -345,11 +345,10 @@ class Bvt32RouteGroupKernel:
                 if c > Int32(0)
                 else Int32(0)
             )
-            is_hi_i = (
-                Int32(1)
-                if (e < E and Int32(b3_ld_nc_u8(rates_i64 + Int64(e))) >= Int32(5))
-                else Int32(0)
-            )
+            # CuTeDSL evaluates both sides of `and`, so the bound check has to guard the
+            # load itself or threads past the last expert read beyond the rate table.
+            rate_e = Int32(b3_ld_nc_u8(rates_i64 + Int64(e))) if e < E else Int32(0)
+            is_hi_i = Int32(1) if rate_e >= Int32(5) else Int32(0)
             if e < E:
                 b3_st_shared_i32(
                     s_cnt + Uint32(e << Int32(2)), (c << Int32(1)) | is_hi_i

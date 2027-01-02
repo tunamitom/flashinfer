@@ -42,7 +42,7 @@ from b12x.moe._shared.p8.bvt32.kernels_prefill import (
     Bvt32WsFc2M128Kernel,
 )
 
-BVT32_COMPILE_VERSION = 7
+BVT32_COMPILE_VERSION = 8
 BVT32_ARENA_ALIGNMENT = 256
 BVT32_PREFILL_CHUNK_TOKENS = 8192
 BVT32_PROGRAM_FACTORY = __name__ + ":compile_bvt32_programs"
