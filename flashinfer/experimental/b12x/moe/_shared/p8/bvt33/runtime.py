@@ -54,6 +54,14 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
     dec_w1_n16_smem_u32,
     dec_w2_smem_u32,
 )
+from b12x.moe._shared.p8.bvt33.kernels_decode_ep import (
+    EP_CTAS_PER_SM,
+    EP_MAX_ROUTES,
+    EP_MAX_SPLIT,
+    Bvt33EpDecW1Kernel,
+    Bvt33EpDecW2Kernel,
+    ep_partial_nbytes,
+)
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
     WS_FC1_UNGATED_M96_BASE_SMEM_U32,
@@ -86,7 +94,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 39
+BVT33_COMPILE_VERSION = 42
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -129,6 +137,7 @@ class Bvt33ProgramSpec:
     regime1_max_m: int = 1024
     m16_w1_8w_min_m: int = 16
     m16_w1_4w_min_m: int = 48
+    ep_decode: bool = False
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
     is_bvt33_pair8k: bool = True
@@ -160,6 +169,8 @@ class Bvt33CompiledPrograms:
     reduce_topk_accum: object
     dec_w1_n16_splitk: object = None
     dec_w1_splitk_reduce: object = None
+    ep_dec_w1: object = None
+    ep_dec_w2: object = None
     route_grp_96: object = None
     route_grp_192: object = None
     ws_fc1_m96: object = None
@@ -196,6 +207,7 @@ def _compile_bvt33_bundle(
     m16_w2_max_regs: int,
     need_prefill: bool,
     ordinal: int = 0,
+    ep_decode: bool = False,
 ) -> Bvt33CompiledPrograms:
     dev_idx = int(ordinal)
     with torch.cuda.device(dev_idx):
@@ -345,6 +357,41 @@ def _compile_bvt33_bundle(
                 ),
                 4,
                 2,
+            )
+        ep_dec_w1 = None
+        ep_dec_w2 = None
+        if ep_decode:
+            ep_w1_kern = Bvt33EpDecW1Kernel(
+                experts=experts,
+                topk=topk,
+                hidden=hidden,
+                inter=intermediate,
+                lut_entries=lut_entries,
+                sign_xor_mode=sign_xor_mode,
+                rate_s_bits_packed=rate_s_bits_packed,
+                use_pdl=use_pdl,
+            )
+            ep_dec_w1 = _c(
+                "ep_dec_w1", ep_w1_kern, 9, 3, ptxas_extra="--override-directive-values"
+            )
+            ep_dec_w2 = _c(
+                "ep_dec_w2",
+                Bvt33EpDecW2Kernel(
+                    experts=experts,
+                    hidden=hidden,
+                    inter=intermediate,
+                    w1_units=ep_w1_kern.units,
+                    apply_h128=apply_h128_mid,
+                    activation=activation,
+                    clamp_scale=clamp_scale,
+                    lut_entries=lut_entries,
+                    sign_xor_mode=sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                    use_pdl=use_pdl,
+                ),
+                8,
+                4,
+                ptxas_extra="--override-directive-values",
             )
         dec_w2_64 = _c(
             "dec_w2_64",
@@ -683,6 +730,8 @@ def _compile_bvt33_bundle(
         dec_w1_n16=dec_w1_n16,
         dec_w1_n16_splitk=dec_w1_n16_splitk,
         dec_w1_splitk_reduce=dec_w1_splitk_reduce,
+        ep_dec_w1=ep_dec_w1,
+        ep_dec_w2=ep_dec_w2,
         dec_w2_64=dec_w2_64,
         dec_w2_32=dec_w2_32,
         m16_w1_8w=m16_w1_8w,
@@ -702,6 +751,8 @@ def _compile_bvt33_bundle(
     )
     if dec_w1_n16_splitk is not None:
         progs.extend([dec_w1_n16_splitk, dec_w1_splitk_reduce])
+    if ep_dec_w1 is not None:
+        progs.extend([ep_dec_w1, ep_dec_w2])
     return attach_programs(bundle, *progs)
 
 
@@ -729,6 +780,7 @@ def compile_bvt33_programs(
         spec.m16_w2_max_regs,
         need_prefill=(int(tokens) > int(spec.regime1_max_m)),
         ordinal=int(ordinal),
+        ep_decode=bool(spec.ep_decode),
     )
 
 
@@ -740,6 +792,7 @@ def _bvt33_scratch_layout(
     tokens: int,
     *,
     regime1_max_m: int = 1024,
+    ep_decode: bool = False,
 ) -> tuple[dict[str, tuple[int, int]], int]:
     M = max(1, int(tokens))
     R = M * topk
@@ -784,6 +837,8 @@ def _bvt33_scratch_layout(
     alloc("d_tile_cnt", max_tiles * 4)
     alloc("d_meta", 16 * 4)
     alloc("d_w1_splitk", min(R, 16) * 4 * 2 * I * 4)
+    if ep_decode:
+        alloc("d_ep_partial", ep_partial_nbytes(R, I))
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
@@ -796,6 +851,7 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
         spec.topk,
         eff,
         regime1_max_m=spec.regime1_max_m,
+        ep_decode=spec.ep_decode,
     )[1]
 
 
@@ -843,6 +899,7 @@ class Bvt33Pair8kNativeTPMoE:
         m16_w1_8w_min_m: int = 16,
         m16_w1_4w_min_m: int = 48,
         deterministic_prefill: bool = False,
+        ep_decode: bool = False,
     ):
         self.layer = int(layer)
         self.tp_rank = int(tp_rank)
@@ -940,6 +997,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.m16_w1_8w_min_m = int(m16_w1_8w_min_m)
         self.m16_w1_4w_min_m = int(m16_w1_4w_min_m)
         self.deterministic_prefill = bool(deterministic_prefill)
+        self.ep_decode = bool(ep_decode)
         self.apply_h128_in = bool(int(metadata.get("apply_h128_in", "1")))
         self.apply_h128_mid = bool(int(metadata.get("apply_h128_mid", "1")))
         self.w2_output_h512_fused = bool(int(metadata.get("w2_output_h512_fused", "0")))
@@ -1110,6 +1168,19 @@ class Bvt33Pair8kNativeTPMoE:
             )
         self.num_luts = int(num_luts)
         self.per_rate_lut = self.num_luts > 1
+        if self.ep_decode and not (
+            self.tile_layout == "hyb_n32k64"
+            and self.gated
+            and not self.per_rate_lut
+            and self.use_noalloc
+            and self.intermediate % 1024 == 0
+        ):
+            raise ValueError(
+                "ep_decode requires a gated hyb_n32k64 codec with one codebook, use_noalloc, and "
+                f"intermediate % 1024 == 0; got tile_layout={self.tile_layout!r}, gated={self.gated}, "
+                f"num_luts={self.num_luts}, use_noalloc={self.use_noalloc}, "
+                f"intermediate={self.intermediate}"
+            )
         self.codebook_lut_sha256 = codebook_lut_sha256(
             lut_2d, active_rate_ids=active_rates
         )
@@ -1197,6 +1268,7 @@ class Bvt33Pair8kNativeTPMoE:
             regime1_max_m=self.regime1_max_m,
             m16_w1_8w_min_m=self.m16_w1_8w_min_m,
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
+            ep_decode=self.ep_decode,
         )
 
     @property
@@ -1277,6 +1349,7 @@ class Bvt33Pair8kNativeTPMoE:
             self.topk,
             M,
             regime1_max_m=self.regime1_max_m,
+            ep_decode=self.ep_decode,
         )
         if scratch.numel() * scratch.element_size() < req:
             raise ValueError(
@@ -1354,6 +1427,7 @@ class Bvt33Pair8kNativeTPMoE:
             self.topk,
             M,
             regime1_max_m=self.regime1_max_m,
+            ep_decode=self.ep_decode,
         )
         raw = scratch.view(torch.uint8)
         if raw.numel() < req:
@@ -1409,7 +1483,50 @@ class Bvt33Pair8kNativeTPMoE:
             )
             p_ids = _ptr(ids_c)
 
-            if regime == 0:
+            use_ep = (
+                self.ep_decode
+                and regime == 0
+                and progs.ep_dec_w1 is not None
+                and not per_route_out
+                and force_dec_n_rep == 0
+                and force_dec_split_k == 0
+                and R <= EP_MAX_ROUTES
+            )
+            if use_ep:
+                # Rows of non-local (-1) routes stay unwritten; reduce_topk skips them.
+                p_part = _ptr(v("d_ep_partial"))
+                ep_grid = Int32(eff_sms * EP_CTAS_PER_SM)
+                progs.ep_dec_w1(
+                    p_w1c,
+                    p_w1o,
+                    p_w1r,
+                    p_w1s,
+                    p_lut,
+                    p_pa,
+                    p_sf,
+                    p_ids,
+                    p_part,
+                    Int32(R),
+                    ep_grid,
+                    Int32(EP_MAX_SPLIT),
+                    stream,
+                )
+                progs.ep_dec_w2(
+                    p_w2c,
+                    p_w2o,
+                    p_w2r,
+                    p_w2s,
+                    p_lut,
+                    p_part,
+                    p_ids,
+                    p_rt,
+                    Int32(R),
+                    ep_grid,
+                    ep_grid,
+                    Int32(EP_MAX_SPLIT),
+                    stream,
+                )
+            elif regime == 0:
                 p_act = _ptr(v("d_act_raw"))
                 if self.tile_layout not in ("hyb_4x32", "hyb_n32k64") and (force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16)):
                     # M=1..2 (R<=16): N=8 maximizes CTA wave balance across mixed rates
