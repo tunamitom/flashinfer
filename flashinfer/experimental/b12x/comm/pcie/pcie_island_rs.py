@@ -14,6 +14,7 @@ from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
 from ._island_copy import copy_scratch_bytes
+from ._island_slab_layout import island_env_flag, ro_region_bytes, ro_slot_bytes_for_capacity
 from ._island_rs_cute import (
     GROUP_TIMING_FIELDS,
     HEADER_BYTES,
@@ -176,9 +177,15 @@ class PCIeIslandRSAllReduce:
         self.stage_offset = _align_up(HEADER_BYTES)
         self.part_offset = _align_up(self.stage_offset + 2 * vector_bytes)
         self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
-        self.slab_bytes = _align_up(
-            self.final_offset + 2 * vector_bytes
-        ) + copy_scratch_bytes(self.quarter_capacity, world_size=self.world_size)
+        copy_base = _align_up(self.final_offset + 2 * vector_bytes)
+        self.ro_offset = _align_up(
+            copy_base + copy_scratch_bytes(self.quarter_capacity, world_size=self.world_size)
+        )
+        self.ro_slot_bytes = ro_slot_bytes_for_capacity()
+        self.ro_fused_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_FUSED", default=True
+        )
+        self.slab_bytes = self.ro_offset + ro_region_bytes()
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
         self._ipc.cudaSetDevice(self.device.index or 0)
