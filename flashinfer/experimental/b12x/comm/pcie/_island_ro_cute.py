@@ -717,27 +717,36 @@ class _IslandRONorm3584Launch:
                 if tidx < Int32(self._out_v4):
                     col_pack = begin_pack + tidx
                     wt = (wt0, wt1, wt2, wt3)
-                    ow = []
-                    for j in cutlass.range_constexpr(4):
-                        xl, xh = unpack_bf16x2(sh_row[col_pack * Int32(4) + Int32(j)])
-                        wl, wh = unpack_bf16x2(wt[j])
-                        np = pack_f32x2_to_bf16x2(
-                            _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
-                        )
-                        nl, nh = unpack_bf16x2(np)
-                        ow.append(
-                            pack_f32x2_to_bf16x2(
-                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
-                            )
-                        )
-                    st_global_v4_u32(
+                    out_addr = (
                         Int64(out.toint())
-                        + (row * Int64(self._out_v4) + Int64(tidx)) * Int64(16),
-                        ow[0],
-                        ow[1],
-                        ow[2],
-                        ow[3],
+                        + (row * Int64(self._out_v4) + Int64(tidx)) * Int64(16)
                     )
+                    if col_pack < Int32(448):
+                        ow = []
+                        for j in cutlass.range_constexpr(4):
+                            xl, xh = unpack_bf16x2(sh_row[col_pack * Int32(4) + Int32(j)])
+                            wl, wh = unpack_bf16x2(wt[j])
+                            np = pack_f32x2_to_bf16x2(
+                                _mul_rn_f32(xl, rstd), _mul_rn_f32(xh, rstd)
+                            )
+                            nl, nh = unpack_bf16x2(np)
+                            ow.append(
+                                pack_f32x2_to_bf16x2(
+                                    _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                                )
+                            )
+                        st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
+                    else:
+                        ow = []
+                        for j in cutlass.range_constexpr(4):
+                            wl, wh = unpack_bf16x2(wt[j])
+                            ow.append(
+                                pack_f32x2_to_bf16x2(
+                                    _mul_rn_f32(Float32(0.0), wl),
+                                    _mul_rn_f32(Float32(0.0), wh),
+                                )
+                            )
+                        st_global_v4_u32(out_addr, ow[0], ow[1], ow[2], ow[3])
                 if cutlass.const_expr(self._rows > self._epi_ctas):
                     cute.arch.barrier()
                 row += Int64(self._epi_ctas)
@@ -1752,7 +1761,7 @@ def get_island_ro_norm3584_launcher(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "comm.pcie.island_ro_norm3584.bf16",
-                4,
+                5,
                 (int(rank), int(rows), int(ab), int(epi_ctas), int(world_size), int(out_cols)),
                 labels=("rank", "rows", "active_blocks", "epi_ctas", "world_size", "out_cols"),
             ),
