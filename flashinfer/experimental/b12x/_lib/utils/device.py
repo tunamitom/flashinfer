@@ -14,7 +14,7 @@
 
 """CUDA device capabilities and launch geometry."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import cuda.bindings.driver as cuda
 import cutlass
 import functools
@@ -949,6 +949,21 @@ def effective_cooperative_sms(
     if reserve_sms >= active_sms:
         raise ValueError(f"reserve_sms must be in [0, {active_sms}), got {reserve_sms}")
     return active_sms - reserve_sms
+
+
+
+def cuda_device_context(
+    device: torch.device | int | str | None,
+):
+    """Return ``torch.cuda.device(device)`` for CUDA devices when CUDA is available."""
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return torch.cuda.device(dev)
+    return nullcontext()
 
 
 @torch._dynamo.disable
